@@ -14,6 +14,8 @@ import (
 // environment (inherits: [environments]), which the loader passes to ParseAndLoad as ctxEnv.
 // The child's own environment of the same name overrides the parent's kubeContext, like it
 // overrides the parent's values (see loadEnvValues: MergeMaps(ctxEnv.Values, newEnv.Values)).
+// helmDefaults.kubeContext stays below both: it only fills the gap when neither the parent's
+// nor the child's environment sets a kubeContext.
 func TestInheritedEnvironmentKubeContext(t *testing.T) {
 	const releases = `
 releases:
@@ -38,6 +40,11 @@ environments:
 environments:
   prod:
     values: []
+---
+`
+	const helmDefaultsWithContext = `
+helmDefaults:
+  kubeContext: defaults-cluster
 ---
 `
 
@@ -76,6 +83,20 @@ environments:
 			parent:       &environment.Environment{Name: "prod"},
 			wantEnv:      "child-cluster",
 			wantEffected: "child-cluster",
+		},
+		{
+			name:         "parent kubeContext beats the child's helmDefaults",
+			child:        helmDefaultsWithContext + releases,
+			parent:       &environment.Environment{Name: "prod", KubeContext: "prod-cluster"},
+			wantEnv:      "prod-cluster",
+			wantEffected: "prod-cluster",
+		},
+		{
+			name:         "helmDefaults fills the gap when neither environment sets a kubeContext",
+			child:        helmDefaultsWithContext + releases,
+			parent:       &environment.Environment{Name: "prod"},
+			wantEnv:      "",
+			wantEffected: "defaults-cluster",
 		},
 		{
 			name:         "release kubeContext beats the inherited environment",
