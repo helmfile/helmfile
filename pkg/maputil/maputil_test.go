@@ -1202,6 +1202,8 @@ func TestSet_RejectsMalformedListIndex(t *testing.T) {
 		{key: "foo[0]bar[1]", wantErr: `invalid list index in "foo[0]bar[1]": expected <key>[<index>]`},
 		{key: "foo[a]", wantErr: `invalid list index in "foo[a]": expected <key>[<index>]`},
 		{key: "foo[0", wantErr: `invalid list index in "foo[0": expected <key>[<index>]`},
+		{key: "[0]", wantErr: `invalid list index in "[0]": expected <key>[<index>]`},
+		{key: "foo[0].[1]", wantErr: `invalid list index in "[1]": expected <key>[<index>]`},
 		{key: "foo[0][-1]", wantErr: `negative index -1 not allowed in "foo[0][-1]"`},
 		{key: "foo[0][65537]", wantErr: `index 65537 in "foo[0][65537]" is greater than the maximum supported index of 65536`},
 	}

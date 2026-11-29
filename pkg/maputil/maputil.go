@@ -181,13 +181,17 @@ func (a indexedKeyArg) set(m map[string]any, value any) {
 }
 
 // getCursor parses one part of a key: either a map key such as "foo", or a
-// key followed by list indexes such as "foo[0]" or "foo[0][1]". Anything else
-// after the first "[", such as "foo[a]" or "foo[0]bar", is an error, as it is
+// key followed by list indexes such as "foo[0]" or "foo[0][1]". A missing
+// key before the first "[", an index that is not a number, and anything else
+// after an index, such as "foo[a]" or "foo[0]bar", are errors, as they are
 // in Helm's --set.
 func getCursor(key string) (arg, error) {
 	name, rest, found := strings.Cut(key, "[")
 	if !found {
 		return keyArg{key: key}, nil
+	}
+	if name == "" {
+		return nil, invalidListIndexError(key)
 	}
 
 	var indexes []int
