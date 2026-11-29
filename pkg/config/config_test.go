@@ -94,6 +94,11 @@ func TestNewCLIConfigImplStateValuesSet(t *testing.T) {
 			},
 		},
 		{
+			name: "nested list indexes",
+			set:  []string{`matrix[0][1]=x`},
+			want: map[string]any{"matrix": []any{[]any{nil, "x"}}},
+		},
+		{
 			name: "even backslashes leave comma as an assignment separator",
 			set:  []string{`path=C:\\,count=2`},
 			want: map[string]any{"path": `C:\\`, "count": int64(2)},
@@ -142,6 +147,11 @@ func TestNewCLIConfigImplStateValuesSet(t *testing.T) {
 			name:    "list index above the maximum is rejected",
 			set:     []string{"servers[65537]=a"},
 			wantErr: `--state-values-set: invalid assignment "servers[65537]=a": index 65537 in "servers[65537]" is greater than the maximum supported index of 65536`,
+		},
+		{
+			name:    "malformed list index is rejected",
+			set:     []string{"servers[a].host=b"},
+			wantErr: `--state-values-set: invalid assignment "servers[a].host=b": invalid list index in "servers[a]": expected <key>[<index>]`,
 		},
 	}
 
@@ -258,6 +268,16 @@ func TestNewCLIConfigImplStateValuesSetString(t *testing.T) {
 			name:    "negative list index is rejected",
 			set:     []string{"servers[-1]=a"},
 			wantErr: `--state-values-set-string: invalid assignment "servers[-1]=a": negative index -1 not allowed in "servers[-1]"`,
+		},
+		{
+			name: "nested list indexes",
+			set:  []string{"matrix[0][1]=x"},
+			want: map[string]any{"matrix": []any{[]any{nil, "x"}}},
+		},
+		{
+			name:    "malformed list index is rejected",
+			set:     []string{"servers[0]host=a"},
+			wantErr: `--state-values-set-string: invalid assignment "servers[0]host=a": invalid list index in "servers[0]host": expected <key>[<index>]`,
 		},
 	}
 
