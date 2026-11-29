@@ -397,22 +397,16 @@ type MergeOptions struct {
 // same strategy is propagated to the nested MergeMaps and mergeSlices calls,
 // maintaining consistent merge semantics. With ArrayMergeStrategyMerge, a CLI
 // override such as foo[0][1]=x therefore keeps the other elements of foo[0].
+// With ArrayMergeStrategySparse, a nested array is merged into the base one
+// only when it contains a nil itself; a complete nested array replaces the
+// base one, as a complete outer array does.
 func mergeSlices(base, override []any, strategy ArrayMergeStrategy) []any {
 	if strategy == ArrayMergeStrategyReplace {
 		return override
 	}
 
-	if strategy == ArrayMergeStrategySparse {
-		isSparse := false
-		for _, v := range override {
-			if v == nil {
-				isSparse = true
-				break
-			}
-		}
-		if !isSparse {
-			return override
-		}
+	if strategy == ArrayMergeStrategySparse && !isSparse(override) {
+		return override
 	}
 
 	// Merge element-by-element (for ArrayMergeStrategyMerge or sparse arrays)
@@ -427,21 +421,10 @@ func mergeSlices(base, override []any, strategy ArrayMergeStrategy) []any {
 			continue
 		}
 
-		if overrideMap, ok := overrideVal.(map[string]any); ok {
-			if i < len(base) {
-				if baseMap, ok := base[i].(map[string]any); ok {
-					result[i] = MergeMaps(baseMap, overrideMap, MergeOptions{ArrayStrategy: strategy})
-					continue
-				}
-			}
-		}
-
-		if overrideSlice, ok := overrideVal.([]any); ok {
-			if i < len(base) {
-				if baseSlice, ok := base[i].([]any); ok {
-					result[i] = mergeSlices(baseSlice, overrideSlice, strategy)
-					continue
-				}
+		if i < len(base) {
+			if merged, ok := mergeElement(base[i], overrideVal, strategy); ok {
+				result[i] = merged
+				continue
 			}
 		}
 
@@ -449,4 +432,33 @@ func mergeSlices(base, override []any, strategy ArrayMergeStrategy) []any {
 	}
 
 	return result
+}
+
+// isSparse reports whether an override array contains a nil, which marks the
+// element as inherited from the base array.
+func isSparse(override []any) bool {
+	for _, v := range override {
+		if v == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeElement merges one element of an override array into the element at the
+// same index of the base array when both hold a map or an array, which are
+// merged recursively with the same strategy. It reports false when the override
+// element is to be used as-is instead.
+func mergeElement(baseVal, overrideVal any, strategy ArrayMergeStrategy) (any, bool) {
+	switch overrideVal := overrideVal.(type) {
+	case map[string]any:
+		if baseMap, ok := baseVal.(map[string]any); ok {
+			return MergeMaps(baseMap, overrideVal, MergeOptions{ArrayStrategy: strategy}), true
+		}
+	case []any:
+		if baseSlice, ok := baseVal.([]any); ok {
+			return mergeSlices(baseSlice, overrideVal, strategy), true
+		}
+	}
+	return nil, false
 }

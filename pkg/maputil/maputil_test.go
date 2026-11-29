@@ -1191,6 +1191,44 @@ func TestMergeMaps_MergeStrategyMergesNestedLists(t *testing.T) {
 	}
 }
 
+// With the sparse strategy, a nested list follows the same rule as the outer
+// one once that is merged element by element: it is merged when it contains a
+// nil itself and replaces the base list otherwise.
+func TestMergeMaps_SparseStrategyMergesSparseNestedLists(t *testing.T) {
+	base := map[string]any{"foo": []any{[]any{"a", "b"}, "c"}}
+
+	tests := []struct {
+		name     string
+		override []any
+		expected []any
+	}{
+		{
+			name:     "sparse nested list is merged",
+			override: []any{[]any{nil, "y"}, nil},
+			expected: []any{[]any{"a", "y"}, "c"},
+		},
+		{
+			name:     "complete nested list replaces the base list",
+			override: []any{[]any{"x", "y"}, nil},
+			expected: []any{[]any{"x", "y"}, "c"},
+		},
+		{
+			name:     "complete outer list replaces even a nested list with a nil",
+			override: []any{[]any{nil, "y"}, "x"},
+			expected: []any{[]any{nil, "y"}, "x"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := MergeMaps(base, map[string]any{"foo": tt.override})["foo"]
+			if !reflect.DeepEqual(got, tt.expected) {
+				t.Errorf("unexpected result: expected=%v, actual=%v", tt.expected, got)
+			}
+		})
+	}
+}
+
 // A malformed list index is reported instead of being silently dropped or
 // turned into a map key. Helm's --set also rejects foo[0]bar and foo[a].
 func TestSet_RejectsMalformedListIndex(t *testing.T) {
