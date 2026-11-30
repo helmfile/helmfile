@@ -248,6 +248,10 @@ environments:
 
 **Important:** An empty array `[]` has no nils, so it **replaces entirely**. This is intentional: explicitly setting an empty array clears the base array.
 
+**Nested arrays:** An array inside an array follows the same rule. Once the outer array is merged
+element-by-element, a nested array that contains `nil` is merged the same way, and a nested array
+without `nil` replaces the base one.
+
 #### 2. CLI Override Strategy (Element-by-Element Merge)
 
 For `--state-values-set` CLI overrides, arrays are **always merged element-by-element**:
@@ -255,6 +259,9 @@ For `--state-values-set` CLI overrides, arrays are **always merged element-by-el
 ```bash
 # This only changes index 0, preserves other indices
 helmfile --state-values-set 'servers[0]=prod1.example.com' sync
+
+# Indexes nest like in Helm's --set: this only changes index 1 of the array at index 0
+helmfile --state-values-set 'matrix[0][1]=x' sync
 ```
 
 #### 3. Environment Values (Replace by Default)
