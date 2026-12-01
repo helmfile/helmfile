@@ -1,14 +1,11 @@
 package argparser
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
 type keyVal struct {
 	key       string
 	val       string
-	spaceFlag bool
+	hasEquals bool
 }
 type argMap struct {
 	m     map[string][]*keyVal
@@ -32,17 +29,17 @@ func removeEmptyArgs(args []string) []string {
 }
 
 // SetArg sets a flag and value in the map
-func (a *argMap) SetArg(flag, arg string, isSpace bool) {
+func (a *argMap) SetArg(flag, arg string, hasEquals bool) {
 	// if flag is empty, return
 	if len(flag) == 0 {
 		return
 	}
 	if _, exists := a.m[flag]; !exists {
-		keyarg := &keyVal{key: flag, val: arg, spaceFlag: isSpace}
+		keyarg := &keyVal{key: flag, val: arg, hasEquals: hasEquals}
 		a.m[flag] = append(a.m[flag], keyarg)
 		a.flags = append(a.flags, flag)
 	} else {
-		keyarg := &keyVal{key: flag, val: arg, spaceFlag: isSpace}
+		keyarg := &keyVal{key: flag, val: arg, hasEquals: hasEquals}
 		a.m[flag] = append(a.m[flag], keyarg)
 	}
 }
@@ -63,7 +60,7 @@ func analyzeArgs(am *argMap, args string) {
 			if len(argVal) > 1 {
 				arg := argVal[0]
 				value := argVal[1]
-				am.SetArg(arg, value, false)
+				am.SetArg(arg, value, true)
 			} else {
 				// check if next value is arg to flag
 				if index+1 < len(argsVals) {
@@ -71,7 +68,7 @@ func analyzeArgs(am *argMap, args string) {
 					if isNewFlag(nextVal) {
 						am.SetArg(arg, "", false)
 					} else {
-						am.SetArg(arg, nextVal, true)
+						am.SetArg(arg, nextVal, false)
 					}
 				} else {
 					am.SetArg(arg, "", false)
@@ -89,13 +86,12 @@ func CollectArgs(args string) []string {
 		val := argsMap.m[flag]
 
 		for _, obj := range val {
-			if obj.val != "" {
-				if obj.spaceFlag {
-					argArr = append(argArr, obj.key, obj.val)
-				} else {
-					argArr = append(argArr, fmt.Sprintf("%s=%s", obj.key, obj.val))
-				}
-			} else {
+			switch {
+			case obj.hasEquals:
+				argArr = append(argArr, obj.key+"="+obj.val)
+			case obj.val != "":
+				argArr = append(argArr, obj.key, obj.val)
+			default:
 				argArr = append(argArr, obj.key)
 			}
 		}
