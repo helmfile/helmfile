@@ -8001,6 +8001,8 @@ func TestHelmState_DiffReleases_FailedReleaseForcesUpgrade(t *testing.T) {
 
 func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 	dir := t.TempDir()
+	setFile := filepath.Join(dir, "payload.txt")
+	require.NoError(t, os.WriteFile(setFile, []byte("001\n"), 0600))
 	st := &HelmState{
 		RenderedValues: map[string]any{},
 		FilePath:       filepath.Join(dir, "helmfile.yaml"),
@@ -8010,6 +8012,16 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 	}
 	st.Releases = []ReleaseSpec{{
 		Name: "example",
+		SetValues: []SetValue{
+			{Name: "replicas", Value: "2"},
+			{Name: "image.tag", Value: "release-set"},
+			{Name: "labels", Values: []any{"one", "two,three"}},
+			{Name: "payload", File: setFile},
+		},
+		SetStringValues: []SetValue{
+			{Name: "precision", Value: "true"},
+			{Name: "payload", Value: "ignored-string"},
+		},
 		Values: []any{map[string]any{
 			"replicas": 1,
 			"image":    map[string]any{"tag": "release", "repository": "example"},
@@ -8018,23 +8030,46 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 
 	additional := filepath.Join(dir, "additional.yaml")
 	require.NoError(t, os.WriteFile(additional, []byte("replicas: 3\n"), 0600))
-	output := filepath.Join(dir, "output.yaml")
-	require.Empty(t, st.WriteReleasesValues(nil, []string{additional}, &WriteValuesOpts{
-		Set:                []string{"replicas=2", "image.tag=override"},
-		OutputFileTemplate: output,
-	}))
+	for _, tt := range []struct {
+		name     string
+		set      []string
+		replicas int
+		tag      string
+	}{
+		{name: "release set", replicas: 2, tag: "release-set"},
+		{
+			name:     "CLI set overrides release set",
+			set:      []string{"replicas=4", "image.tag=override", "payload=ignored", "precision=false"},
+			replicas: 4,
+			tag:      "override",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "output.yaml")
+			require.Empty(t, st.WriteReleasesValues(nil, []string{additional}, &WriteValuesOpts{
+				Set:                tt.set,
+				OutputFileTemplate: output,
+			}))
 
-	data, err := os.ReadFile(output)
-	require.NoError(t, err)
-	var got struct {
-		Replicas int
-		Image    struct {
-			Tag        string
-			Repository string
-		}
+			data, err := os.ReadFile(output)
+			require.NoError(t, err)
+			var got struct {
+				Replicas  int
+				Labels    []string
+				Payload   string
+				Precision any
+				Image     struct {
+					Tag        string
+					Repository string
+				}
+			}
+			require.NoError(t, yaml.Unmarshal(data, &got))
+			assert.Equal(t, tt.replicas, got.Replicas)
+			assert.Equal(t, tt.tag, got.Image.Tag)
+			assert.Equal(t, "example", got.Image.Repository)
+			assert.Equal(t, []string{"one", "two,three"}, got.Labels)
+			assert.Equal(t, "001\n", got.Payload)
+			assert.Equal(t, "true", got.Precision)
+		})
 	}
-	require.NoError(t, yaml.Unmarshal(data, &got))
-	assert.Equal(t, 2, got.Replicas)
-	assert.Equal(t, "override", got.Image.Tag)
-	assert.Equal(t, "example", got.Image.Repository)
 }

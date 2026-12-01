@@ -2804,13 +2804,11 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 			}
 		}
 
-		if len(opts.Set) > 0 {
+		if len(release.SetValues) > 0 || len(release.SetStringValues) > 0 || len(opts.Set) > 0 {
 			// Normalize nested YAML maps to the string keys Helm's parser expects.
 			merged = maputil.DeepCopyMap(merged)
-			for _, value := range opts.Set {
-				if err := strvals.ParseInto(value, merged); err != nil {
-					return []error{fmt.Errorf("applying --set for release %s: %w", release.Name, err)}
-				}
+			if err := st.applyWriteValuesSet(release, opts.Set, merged); err != nil {
+				return []error{fmt.Errorf("applying set values for release %s: %w", release.Name, err)}
 			}
 		}
 
@@ -2830,6 +2828,50 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 		}
 	}
 
+	return nil
+}
+
+func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, merged map[string]any) error {
+	flags, err := st.setFlags(release.SetValues, false)
+	if err != nil {
+		return err
+	}
+
+	var values, files []string
+	for pair := range slices.Chunk(flags, 2) {
+		switch pair[0] {
+		case "--set":
+			values = append(values, pair[1])
+		case "--set-file":
+			files = append(files, pair[1])
+		}
+	}
+
+	for _, value := range append(values, cliSet...) {
+		if err := strvals.ParseInto(value, merged); err != nil {
+			return err
+		}
+	}
+
+	// Helm applies --set-string after --set and before --set-file.
+	stringFlags, err := st.setStringFlags(release.SetStringValues, false)
+	if err != nil {
+		return err
+	}
+	for pair := range slices.Chunk(stringFlags, 2) {
+		if err := strvals.ParseIntoString(pair[1], merged); err != nil {
+			return err
+		}
+	}
+
+	for _, file := range files {
+		if err := strvals.ParseIntoFile(file, merged, func(path []rune) (any, error) {
+			data, err := st.fs.ReadFile(string(path))
+			return string(data), err
+		}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
