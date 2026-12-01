@@ -107,10 +107,18 @@ func (r basePathRebaser) path(path string) string {
 		return path
 	}
 	inBase := filepath.Join(r.baseFileDir, path)
+	inIncluding := filepath.Join(r.st.basePath, path)
 	if r.exists(inBase) {
+		// This path used to resolve from the including helmfile's directory,
+		// so say so when it exists there too: the base's file wins now.
+		if r.exists(inIncluding) {
+			r.st.logger.Warnf("WARNING: %s: %q exists both next to this base and in %q, the directory of the helmfile that includes this base. "+
+				"It now resolves from the base's own directory %q.",
+				r.st.FilePath, path, r.st.basePath, r.baseFileDir)
+		}
 		return r.fromIncludingDir(inBase)
 	}
-	if r.exists(filepath.Join(r.st.basePath, path)) {
+	if r.exists(inIncluding) {
 		r.st.logger.Warnf("WARNING: %s: %q is resolved from %q, the directory of the helmfile that includes this base. "+
 			"Relative paths in a base resolve from the base's own directory; write this one relative to %q. "+
 			"Resolving it from the including helmfile is deprecated.",

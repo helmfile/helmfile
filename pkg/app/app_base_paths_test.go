@@ -254,5 +254,8 @@ environments:
 	})
 
 	assert.Equal(t, "from-base-dir", st.RenderedValues["greeting"])
-	assert.Empty(t, basePathWarnings(warnings))
+	// The including directory's file used to win, so the change is reported.
+	found := basePathWarnings(warnings)
+	require.Len(t, found, 1)
+	assert.Contains(t, found[0], `"values/common.yaml" exists both next to this base`)
 }

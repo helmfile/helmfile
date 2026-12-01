@@ -287,9 +287,9 @@ environments:
 
 the values file is `shared/values/common.yaml`. This covers environment `values` and `secrets`, the top-level `values`, `helmfiles` paths, and in releases and release `templates`: a local `chart`, local `dependencies` charts, `values`, `secrets`, `set`/`setString` `file`, `jsonPatches`, `strategicMergePatches` and `transformers`.
 
-Bases written before this resolved such paths from the directory of the helmfile that includes them. A path that does not exist under the base's directory but does under the including helmfile's directory still resolves there, with a deprecation warning; write it relative to the base instead. A path that exists in both places resolves from the base. A base in the same directory as the including helmfile behaves exactly as before.
+Bases written before this resolved such paths from the directory of the helmfile that includes them. A path that does not exist under the base's directory but does under the including helmfile's directory still resolves there, with a deprecation warning; write it relative to the base instead. A path that exists in both places resolves from the base, with a warning, since it resolved from the including helmfile before. A base in the same directory as the including helmfile behaves exactly as before.
 
-Not covered yet: paths given to template functions such as `readFile`, `exec` or `isFile` in a `.gotmpl` base, and release `values` and `secrets` when the release sets `valuesPathPrefix`. These still resolve from the including helmfile's directory.
+Not covered yet: paths given to template functions such as `readFile`, `exec` or `isFile` in a `.gotmpl` base, paths that are themselves templated and rendered later (for example `values/{{ .Release.Name }}.yaml` in a release template), and release `values` and `secrets` when the release sets `valuesPathPrefix`. These still resolve from the including helmfile's directory.
 
 Please also see [the discussion in the issue 388](https://github.com/roboll/helmfile/issues/388#issuecomment-491710348) for more advanced layering examples.
 
