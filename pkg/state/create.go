@@ -204,6 +204,9 @@ func (c *StateCreator) ParseAndLoad(content []byte, baseDir, file string, envNam
 		if len(state.Bases) > 0 {
 			return nil, errors.New("nested `base` helmfile is unsupported. please submit a feature request if you need this!")
 		}
+		// A base is parsed with the including helmfile's directory; its own
+		// relative paths are resolved from the base's directory.
+		state.rebaseBasePaths(filepath.Dir(file))
 	} else {
 		state, err = c.loadBases(envValues, overrode, state, baseDir)
 		if err != nil {
