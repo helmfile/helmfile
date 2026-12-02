@@ -117,10 +117,12 @@ func (r basePathRebaser) path(path string) string {
 	inIncluding := filepath.Join(r.st.basePath, path)
 	if r.exists(inBase) {
 		// A path to the including directory itself, like ".", always exists
-		// there: it is not a second copy of the base's file. Any other path
-		// used to resolve from the including helmfile's directory, so say so
-		// when it exists there too: the base's file wins now.
-		if inIncluding != filepath.Clean(r.st.basePath) && r.exists(inIncluding) {
+		// there, and a path that reaches the same place from both directories,
+		// like "../lib" from a base in a sibling directory, names one file:
+		// neither is a second copy of the base's file. Any other path used to
+		// resolve from the including helmfile's directory, so say so when it
+		// exists there too: the base's file wins now.
+		if inIncluding != filepath.Clean(r.st.basePath) && !r.samePath(inBase, inIncluding) && r.exists(inIncluding) {
 			r.st.logger.Warnf("WARNING: %s: %q exists both next to this base and in %q, "+
 				"the directory of the helmfile that includes this base. "+
 				"It now resolves from the base's own directory %q.",
@@ -137,6 +139,17 @@ func (r basePathRebaser) path(path string) string {
 			r.st.FilePath, path, r.st.basePath, r.baseFileDir)
 	}
 	return path
+}
+
+// samePath reports whether two paths name the same place, a relative one
+// resolved from the working directory.
+func (r basePathRebaser) samePath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	absA, errA := r.st.fs.Abs(a)
+	absB, errB := r.st.fs.Abs(b)
+	return errA == nil && errB == nil && absA == absB
 }
 
 func (r basePathRebaser) exists(path string) bool {

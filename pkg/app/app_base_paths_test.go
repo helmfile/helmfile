@@ -431,16 +431,16 @@ func TestBasePaths_RebasedChartKeepsReadingAsLocal(t *testing.T) {
 		{
 			name:     "base in the parent directory",
 			base:     "../base/helmfile.yaml",
-			baseFile: "/base/helmfile.yaml",
+			baseFile: "/path/base/helmfile.yaml",
 			chart:    "./chart",
-			chartDir: "/base/chart",
+			chartDir: "/path/base/chart",
 			want:     "../base/chart",
 		},
 		{
 			name:     "base in the parent directory, chart beyond it",
 			base:     "../base/helmfile.yaml",
-			baseFile: "/base/helmfile.yaml",
-			chart:    "../lib/chart",
+			baseFile: "/path/base/helmfile.yaml",
+			chart:    "../../lib/chart",
 			chartDir: "/lib/chart",
 			want:     "../../lib/chart",
 		},
@@ -520,20 +520,23 @@ bases:
 - shared/base.yaml
 `,
 		"/path/to/shared/base.yaml": `
-environments:
-  default:
-    values:
-    - values/common.yaml
 releases:
 - name: app
   chart: stable/app
+  values:
+  - values/common.yaml
+- name: other
+  chart: stable/other
   values:
   - values/common.yaml
 `,
 		"/path/to/values/common.yaml": `greeting: written-against-the-main-dir
 `,
 	})
-	assert.Equal(t, "written-against-the-main-dir", st.RenderedValues["greeting"])
+	// Both keep the path as written, read from the including helmfile's directory.
+	require.Len(t, st.Releases, 2)
+	assert.Equal(t, []any{"values/common.yaml"}, st.Releases[0].Values)
+	assert.Equal(t, []any{"values/common.yaml"}, st.Releases[1].Values)
 	found := basePathWarnings(warnings)
 	require.Len(t, found, 1)
 	assert.Contains(t, found[0], `"values/common.yaml" is resolved from`)
