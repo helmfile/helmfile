@@ -118,6 +118,12 @@ func TestAnalyzeArgs(t *testing.T) {
 			hasEquals: true,
 		},
 		{
+			arg:       "--set=",
+			flag:      "--set",
+			val:       "",
+			hasEquals: true,
+		},
+		{
 			arg:  "-f",
 			flag: "-f",
 			val:  "",
@@ -133,8 +139,53 @@ func TestAnalyzeArgs(t *testing.T) {
 	}
 }
 
-func TestCollectArgsPreservesExplicitEmptyValue(t *testing.T) {
-	args := "--description= --wait"
+// TestCollectArgs tests the CollectArgs function
+func TestCollectArgs(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     string
+		expected []string
+	}{
+		{
+			name:     "equals-separated value keeps its inner equals signs",
+			args:     "--set=a=b=c",
+			expected: []string{"--set=a=b=c"},
+		},
+		{
+			name:     "space-separated value keeps its inner equals signs",
+			args:     "--set a=b=c",
+			expected: []string{"--set", "a=b=c"},
+		},
+		{
+			name:     "bare flag",
+			args:     "--wait",
+			expected: []string{"--wait"},
+		},
+		{
+			name:     "explicitly empty value keeps the equals sign",
+			args:     "--description=",
+			expected: []string{"--description="},
+		},
+		{
+			name:     "explicitly empty value followed by a bare flag",
+			args:     "--description= --wait",
+			expected: []string{"--description=", "--wait"},
+		},
+		{
+			name:     "explicitly empty value on a short flag",
+			args:     "-f=",
+			expected: []string{"-f="},
+		},
+		{
+			name:     "repeated flag keeps every pair in insertion order",
+			args:     "--set a=1 --set b=2",
+			expected: []string{"--set", "a=1", "--set", "b=2"},
+		},
+	}
 
-	require.Equal(t, []string{"--description=", "--wait"}, CollectArgs(args))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.expected, CollectArgs(test.args))
+		})
+	}
 }

@@ -93,6 +93,7 @@ helmDefaults:
   kubeContext: kube-context          #dedicated default key for kube-context (--kube-context)
   cleanupOnFail: false               #dedicated default key for helm flag --cleanup-on-fail
   # additional and global args passed to helm (default "")
+  # a flag written as --flag= keeps its explicit empty value while a bare --flag is passed through unchanged
   args:
     - "--set k=v"
   diffArgs:

@@ -28,20 +28,18 @@ func removeEmptyArgs(args []string) []string {
 	return newArgs
 }
 
-// SetArg sets a flag and value in the map
+// SetArg records a flag and its value in the map, registering the flag on first sight.
+// hasEquals is true when the flag was spelled `--k=v` or `--k=`, and false when the value was
+// separated by a space or absent, so that CollectArgs can reproduce the original spelling instead
+// of collapsing an explicitly empty value to a bare flag.
 func (a *argMap) SetArg(flag, arg string, hasEquals bool) {
-	// if flag is empty, return
 	if len(flag) == 0 {
 		return
 	}
 	if _, exists := a.m[flag]; !exists {
-		keyarg := &keyVal{key: flag, val: arg, hasEquals: hasEquals}
-		a.m[flag] = append(a.m[flag], keyarg)
 		a.flags = append(a.flags, flag)
-	} else {
-		keyarg := &keyVal{key: flag, val: arg, hasEquals: hasEquals}
-		a.m[flag] = append(a.m[flag], keyarg)
 	}
+	a.m[flag] = append(a.m[flag], &keyVal{key: flag, val: arg, hasEquals: hasEquals})
 }
 
 // newArgMap creates a new argMap
@@ -58,9 +56,9 @@ func analyzeArgs(am *argMap, args string) {
 		if isNewFlag(arg) {
 			argVal := strings.SplitN(arg, "=", 2)
 			if len(argVal) > 1 {
-				arg := argVal[0]
+				name := argVal[0]
 				value := argVal[1]
-				am.SetArg(arg, value, true)
+				am.SetArg(name, value, true)
 			} else {
 				// check if next value is arg to flag
 				if index+1 < len(argsVals) {
