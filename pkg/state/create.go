@@ -449,7 +449,8 @@ func (c *StateCreator) loadEnvValues(st *HelmState, name string, failOnMissingEn
 		if ctxEnv.Name != "" {
 			newEnv.Name = ctxEnv.Name
 		}
-		if ctxEnv.KubeContext != "" {
+		// Like the values above, the current layer's own kubeContext wins and ctxEnv only fills the gap.
+		if newEnv.KubeContext == "" {
 			newEnv.KubeContext = ctxEnv.KubeContext
 		}
 	}

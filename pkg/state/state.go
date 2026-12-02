@@ -4275,6 +4275,11 @@ func (st *HelmState) getKubeContext(release *ReleaseSpec) string {
 	if release.KubeContext != "" {
 		return release.KubeContext
 	}
+	// st.Env.KubeContext is the resolved environment kubeContext: the environment's own, or the one
+	// inherited from a parent helmfile (inherits: [environments]), which st.Environments does not hold.
+	if st.Env.KubeContext != "" {
+		return st.Env.KubeContext
+	}
 	if st.Environments[st.Env.Name].KubeContext != "" {
 		return st.Environments[st.Env.Name].KubeContext
 	}

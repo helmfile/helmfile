@@ -419,6 +419,8 @@ environments:
     # kubeContext to use for this environment. It takes precedence over helmDefaults.kubeContext;
     # a release's own kubeContext, the top-level kubeContext and the --kube-context flag take
     # precedence over it.
+    # A sub-helmfile with `inherits: [environments]` uses the parent environment's kubeContext too; if the
+    # sub-helmfile declares the same environment with its own kubeContext, that one wins.
     kubeContext: kube-context
 
 #

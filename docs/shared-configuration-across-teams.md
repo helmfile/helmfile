@@ -215,6 +215,13 @@ avoids ambiguity around the directory that relative values files resolve against
 (the parent resolves them once). The child's own `environments:` block, if any,
 still takes precedence per key.
 
+The environment's `kubeContext` is inherited the same way: releases in the sub-helmfile
+use the parent environment's `kubeContext`, unless the child declares the same
+environment with its own `kubeContext`, which wins (as the child's values do). The
+usual precedence still applies on top: `--kube-context` and the top-level `kubeContext`,
+then a release's own `kubeContext`, then the environment's, then
+`helmDefaults.kubeContext`.
+
 ### Transitive inheritance
 
 Inheritance is opt-in at **every** level but the values propagate. If a parent
