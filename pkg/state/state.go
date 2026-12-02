@@ -2844,6 +2844,8 @@ func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, 
 			values = append(values, pair[1])
 		case "--set-file":
 			files = append(files, pair[1])
+		default:
+			return fmt.Errorf("unexpected flag %q rendered from the set entries of release %s", pair[0], release.Name)
 		}
 	}
 
@@ -2858,8 +2860,8 @@ func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, 
 	if err != nil {
 		return err
 	}
-	for pair := range slices.Chunk(stringFlags, 2) {
-		if err := strvals.ParseIntoString(pair[1], merged); err != nil {
+	for _, value := range flagValues(stringFlags) {
+		if err := strvals.ParseIntoString(value, merged); err != nil {
 			return err
 		}
 	}
@@ -2873,6 +2875,15 @@ func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, 
 		}
 	}
 	return nil
+}
+
+// flagValues returns the value of every "name value" pair in flags.
+func flagValues(flags []string) []string {
+	values := make([]string, 0, len(flags)/2)
+	for pair := range slices.Chunk(flags, 2) {
+		values = append(values, pair[1])
+	}
+	return values
 }
 
 type LintOpts struct {

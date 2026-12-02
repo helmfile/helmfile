@@ -8072,4 +8072,93 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 			assert.Equal(t, "true", got.Precision)
 		})
 	}
+
+	t.Run("CLI set without release set entries", func(t *testing.T) {
+		dir := t.TempDir()
+		cliOnly := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(dir, "helmfile.yaml"),
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name: "cli-only",
+				Values: []any{map[string]any{
+					"replicas": 1,
+					"image":    map[string]any{"repository": "example"},
+				}},
+			}},
+		}
+
+		var got struct {
+			Replicas int
+			Image    struct {
+				Repository string
+			}
+		}
+		writeValuesOutput(t, cliOnly, WriteValuesOpts{Set: []string{"replicas=5"}}, &got)
+		assert.Equal(t, 5, got.Replicas)
+		assert.Equal(t, "example", got.Image.Repository)
+	})
+
+	t.Run("relative set file", func(t *testing.T) {
+		// `helmfile -f sub/dir/helmfile.yaml` stores sub/dir as basePath; set.file paths are relative to it.
+		basePath := filepath.Join(t.TempDir(), "sub", "dir")
+		require.NoError(t, os.MkdirAll(basePath, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(basePath, "payload.txt"), []byte("relative\n"), 0600))
+		relative := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(basePath, "helmfile.yaml"),
+			basePath:       basePath,
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name:      "relative",
+				SetValues: []SetValue{{Name: "payload", File: "payload.txt"}},
+			}},
+		}
+
+		var got struct {
+			Payload string
+		}
+		writeValuesOutput(t, relative, WriteValuesOpts{}, &got)
+		assert.Equal(t, "relative\n", got.Payload)
+	})
+
+	t.Run("missing set file", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(dir, "helmfile.yaml"),
+			basePath:       dir,
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name:      "missing-file",
+				SetValues: []SetValue{{Name: "payload", File: "payload.txt"}},
+			}},
+		}
+		output := filepath.Join(dir, "output.yaml")
+
+		errs := missing.WriteReleasesValues(nil, nil, &WriteValuesOpts{OutputFileTemplate: output})
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "applying set values for release missing-file")
+		assert.ErrorContains(t, errs[0], "payload.txt")
+		_, err := os.Stat(output)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+}
+
+// writeValuesOutput runs WriteReleasesValues without additional values files, writing
+// to a fresh output file, and decodes the YAML it wrote into got.
+func writeValuesOutput(t *testing.T, st *HelmState, opts WriteValuesOpts, got any) {
+	t.Helper()
+	opts.OutputFileTemplate = filepath.Join(t.TempDir(), "output.yaml")
+	require.Empty(t, st.WriteReleasesValues(nil, nil, &opts))
+
+	data, err := os.ReadFile(opts.OutputFileTemplate)
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(data, got))
 }
