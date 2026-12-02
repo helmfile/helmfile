@@ -22,7 +22,7 @@ func (st *HelmState) rebaseBasePaths(baseFileDir string) {
 	if filepath.Clean(baseFileDir) == filepath.Clean(st.basePath) {
 		return
 	}
-	r := basePathRebaser{st: st, baseFileDir: baseFileDir}
+	r := basePathRebaser{st: st, baseFileDir: baseFileDir, warned: map[string]bool{}}
 
 	st.DefaultValues = r.anyPaths(st.DefaultValues)
 	for name, env := range st.Environments {
@@ -45,6 +45,11 @@ func (st *HelmState) rebaseBasePaths(baseFileDir string) {
 type basePathRebaser struct {
 	st          *HelmState
 	baseFileDir string
+	// warned lists the paths already reported as resolved from the including
+	// helmfile's directory, so that a path repeated in several fields is
+	// reported once. The methods below take the rebaser by value, so the map
+	// is created when the rebaser is.
+	warned map[string]bool
 }
 
 func (r basePathRebaser) release(release *ReleaseSpec) {
@@ -61,11 +66,10 @@ func (r basePathRebaser) release(release *ReleaseSpec) {
 	release.JSONPatches = r.anyPaths(release.JSONPatches)
 	release.StrategicMergePatches = r.anyPaths(release.StrategicMergePatches)
 	release.Transformers = r.anyPaths(release.Transformers)
-	for i := range release.SetValues {
-		release.SetValues[i].File = r.path(release.SetValues[i].File)
-	}
-	for i := range release.SetStringValues {
-		release.SetStringValues[i].File = r.path(release.SetStringValues[i].File)
+	for _, sets := range [][]SetValue{release.SetValues, release.SetStringValues} {
+		for i := range sets {
+			sets[i].File = r.path(sets[i].File)
+		}
 	}
 }
 
@@ -93,7 +97,10 @@ func (r basePathRebaser) chart(chart string) string {
 		return chart
 	}
 	rebased := r.path(chart)
-	if rebased == chart || filepath.IsAbs(rebased) || strings.HasPrefix(rebased, "..") {
+	// filepath.Rel cleans the result, so a parent directory is exactly ".."
+	// or starts with ".." and a separator; a sibling named "..foo" is not.
+	if rebased == chart || filepath.IsAbs(rebased) || rebased == ".." ||
+		strings.HasPrefix(rebased, ".."+string(filepath.Separator)) {
 		return rebased
 	}
 	// Keep the leading ./ so that the chart still reads as a local path.
@@ -109,16 +116,21 @@ func (r basePathRebaser) path(path string) string {
 	inBase := filepath.Join(r.baseFileDir, path)
 	inIncluding := filepath.Join(r.st.basePath, path)
 	if r.exists(inBase) {
-		// This path used to resolve from the including helmfile's directory,
-		// so say so when it exists there too: the base's file wins now.
-		if r.exists(inIncluding) {
-			r.st.logger.Warnf("WARNING: %s: %q exists both next to this base and in %q, the directory of the helmfile that includes this base. "+
+		// A path to the including directory itself, like ".", always exists
+		// there: it is not a second copy of the base's file. Any other path
+		// used to resolve from the including helmfile's directory, so say so
+		// when it exists there too: the base's file wins now.
+		if inIncluding != filepath.Clean(r.st.basePath) && r.exists(inIncluding) {
+			r.st.logger.Warnf("WARNING: %s: %q exists both next to this base and in %q, "+
+				"the directory of the helmfile that includes this base. "+
 				"It now resolves from the base's own directory %q.",
 				r.st.FilePath, path, r.st.basePath, r.baseFileDir)
 		}
 		return r.fromIncludingDir(inBase)
 	}
-	if r.exists(inIncluding) {
+	// Report a path once, however many fields repeat it.
+	if r.exists(inIncluding) && !r.warned[path] {
+		r.warned[path] = true
 		r.st.logger.Warnf("WARNING: %s: %q is resolved from %q, the directory of the helmfile that includes this base. "+
 			"Relative paths in a base resolve from the base's own directory; write this one relative to %q. "+
 			"Resolving it from the including helmfile is deprecated.",
@@ -129,6 +141,7 @@ func (r basePathRebaser) path(path string) string {
 
 func (r basePathRebaser) exists(path string) bool {
 	if strings.ContainsAny(path, "*?[") {
+		// A bad pattern is left as written and reported later by ExpandPaths.
 		matches, err := r.st.fs.Glob(path)
 		return err == nil && len(matches) > 0
 	}
