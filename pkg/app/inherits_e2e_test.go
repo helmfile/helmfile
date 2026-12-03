@@ -248,7 +248,9 @@ releases:
 `
 
 	tests := []struct {
-		name        string
+		name string
+		// parent helmfile; empty means the default parent, which inherits environments
+		parent      string
 		child       string
 		kubeContext string
 		want        string
@@ -285,12 +287,28 @@ releases:
 			kubeContext: "cli-cluster",
 			want:        "cli-cluster",
 		},
+		{
+			name: "without inherits: the parent environment kubeContext is not applied",
+			parent: `
+environments:
+  prod:
+    kubeContext: prod-cluster
+---
+helmfiles:
+- path: myapp.yaml
+`,
+			child: childRelease,
+			want:  "",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.parent == "" {
+				tt.parent = parent
+			}
 			files := map[string]string{
-				"/path/to/helmfile.yaml": parent,
+				"/path/to/helmfile.yaml": tt.parent,
 				"/path/to/myapp.yaml":    tt.child,
 			}
 
@@ -320,8 +338,12 @@ releases:
 			}, files)
 
 			require.NoError(t, app.Template(applyConfig{concurrency: 1, logger: zap.NewNop().Sugar()}))
+			flags := []string{"--namespace", "ns"}
+			if tt.want != "" {
+				flags = append([]string{"--kube-context", tt.want}, flags...)
+			}
 			require.Equal(t, []exectest.Release{
-				{Name: "myapp", Flags: []string{"--kube-context", tt.want, "--namespace", "ns"}},
+				{Name: "myapp", Flags: flags},
 			}, helm.Templated)
 		})
 	}

@@ -4280,6 +4280,7 @@ func (st *HelmState) getKubeContext(release *ReleaseSpec) string {
 	if st.Env.KubeContext != "" {
 		return st.Env.KubeContext
 	}
+	// Fallback for a state built without loadEnvValues (e.g. unit tests), where only the declaration is set.
 	if st.Environments[st.Env.Name].KubeContext != "" {
 		return st.Environments[st.Env.Name].KubeContext
 	}

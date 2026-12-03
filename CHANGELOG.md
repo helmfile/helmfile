@@ -18,6 +18,10 @@
 
 - The label key `dir` is now reserved for the `dir=` selector. User-defined `dir` labels in `commonLabels` or release `labels` log a warning and are ignored for selector matching; they will be rejected with an error in a future release (#2609)
 
+### Fixed
+
+- A sub-helmfile with `inherits: [environments]` now applies the parent environment's `kubeContext` to its releases; they used to ignore it. The sub-helmfile's own `kubeContext` for that environment still wins, as its values do. For the same reason, in a multi-document helmfile `.Environment.KubeContext` now renders the later document's `kubeContext`, the one helm already received, instead of the first document's (#2928)
+
 ## [1.4.1] - 2026-03-03
 
 ### Fixed

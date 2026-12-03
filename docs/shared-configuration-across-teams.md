@@ -188,7 +188,7 @@ environment values, without having to re-declare them.
 | `apiVersions` | Parent API versions (appended and de-duplicated). |
 | `kubeVersion` | Parent kube version, only when the child left it empty. |
 | `templates` | Parent templates; child's template wins on name conflict. |
-| `environments` | The parent's **resolved** environment values (see note below). |
+| `environments` | The parent's **resolved** environment values and `kubeContext` (see note below). |
 
 ### Precedence
 
