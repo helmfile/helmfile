@@ -6320,6 +6320,13 @@ func Test_appendExtraSyncFlags(t *testing.T) {
 			inputDefaults: []string{"-d=ddd", "non-flag", "--eeee"},
 			expected:      []string{"aaaaa", "-d=ddd", "--eeee"},
 		},
+		{
+			name: "Preserve an explicitly empty flag value",
+			inputOpts: &SyncOpts{
+				SyncArgs: "--description= --wait",
+			},
+			expected: []string{"--description=", "--wait"},
+		},
 	}
 
 	for _, test := range tests {

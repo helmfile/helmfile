@@ -1,14 +1,11 @@
 package argparser
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
 type keyVal struct {
 	key       string
 	val       string
-	spaceFlag bool
+	hasEquals bool
 }
 type argMap struct {
 	m     map[string][]*keyVal
@@ -31,20 +28,18 @@ func removeEmptyArgs(args []string) []string {
 	return newArgs
 }
 
-// SetArg sets a flag and value in the map
-func (a *argMap) SetArg(flag, arg string, isSpace bool) {
-	// if flag is empty, return
+// SetArg records a flag and its value in the map, registering the flag on first sight.
+// hasEquals is true when the flag was spelled `--k=v` or `--k=`, and false when the value was
+// separated by a space or absent, so that CollectArgs can reproduce the original spelling instead
+// of collapsing an explicitly empty value to a bare flag.
+func (a *argMap) SetArg(flag, arg string, hasEquals bool) {
 	if len(flag) == 0 {
 		return
 	}
 	if _, exists := a.m[flag]; !exists {
-		keyarg := &keyVal{key: flag, val: arg, spaceFlag: isSpace}
-		a.m[flag] = append(a.m[flag], keyarg)
 		a.flags = append(a.flags, flag)
-	} else {
-		keyarg := &keyVal{key: flag, val: arg, spaceFlag: isSpace}
-		a.m[flag] = append(a.m[flag], keyarg)
 	}
+	a.m[flag] = append(a.m[flag], &keyVal{key: flag, val: arg, hasEquals: hasEquals})
 }
 
 // newArgMap creates a new argMap
@@ -61,9 +56,9 @@ func analyzeArgs(am *argMap, args string) {
 		if isNewFlag(arg) {
 			argVal := strings.SplitN(arg, "=", 2)
 			if len(argVal) > 1 {
-				arg := argVal[0]
+				name := argVal[0]
 				value := argVal[1]
-				am.SetArg(arg, value, false)
+				am.SetArg(name, value, true)
 			} else {
 				// check if next value is arg to flag
 				if index+1 < len(argsVals) {
@@ -71,7 +66,7 @@ func analyzeArgs(am *argMap, args string) {
 					if isNewFlag(nextVal) {
 						am.SetArg(arg, "", false)
 					} else {
-						am.SetArg(arg, nextVal, true)
+						am.SetArg(arg, nextVal, false)
 					}
 				} else {
 					am.SetArg(arg, "", false)
@@ -89,13 +84,12 @@ func CollectArgs(args string) []string {
 		val := argsMap.m[flag]
 
 		for _, obj := range val {
-			if obj.val != "" {
-				if obj.spaceFlag {
-					argArr = append(argArr, obj.key, obj.val)
-				} else {
-					argArr = append(argArr, fmt.Sprintf("%s=%s", obj.key, obj.val))
-				}
-			} else {
+			switch {
+			case obj.hasEquals:
+				argArr = append(argArr, obj.key+"="+obj.val)
+			case obj.val != "":
+				argArr = append(argArr, obj.key, obj.val)
+			default:
 				argArr = append(argArr, obj.key)
 			}
 		}
