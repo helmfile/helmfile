@@ -297,8 +297,14 @@ environments:
 helmfiles:
 - path: myapp.yaml
 `,
-			child: childRelease,
-			want:  "",
+			// The child declares prod itself: without inherits it has no prod
+			// otherwise, and helmfile would skip it instead of templating it.
+			child: `
+environments:
+  prod: {}
+---
+` + childRelease,
+			want: "",
 		},
 	}
 
