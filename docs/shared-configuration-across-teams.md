@@ -188,7 +188,7 @@ environment values, without having to re-declare them.
 | `apiVersions` | Parent API versions (appended and de-duplicated). |
 | `kubeVersion` | Parent kube version, only when the child left it empty. |
 | `templates` | Parent templates; child's template wins on name conflict. |
-| `environments` | The parent's **resolved** environment values (see note below). |
+| `environments` | The parent's **resolved** environment values and `kubeContext` (see note below). |
 
 ### Precedence
 
@@ -214,6 +214,13 @@ overrides and decrypted secrets), not the `environments:` declaration block. Thi
 avoids ambiguity around the directory that relative values files resolve against
 (the parent resolves them once). The child's own `environments:` block, if any,
 still takes precedence per key.
+
+The environment's `kubeContext` is inherited the same way: releases in the sub-helmfile
+use the parent environment's `kubeContext`, unless the child declares the same
+environment with its own `kubeContext`, which wins (as the child's values do). The
+usual precedence still applies on top: `--kube-context` and the top-level `kubeContext`,
+then a release's own `kubeContext`, then the environment's, then
+`helmDefaults.kubeContext`.
 
 ### Transitive inheritance
 

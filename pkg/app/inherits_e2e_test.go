@@ -1,15 +1,21 @@
 package app
 
 import (
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/helmfile/vals"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/helmfile/helmfile/pkg/exectest"
+	ffs "github.com/helmfile/helmfile/pkg/filesystem"
+	"github.com/helmfile/helmfile/pkg/helmexec"
 	"github.com/helmfile/helmfile/pkg/state"
 	"github.com/helmfile/helmfile/pkg/testhelper"
 )
@@ -218,4 +224,133 @@ releases:
 	require.NotNil(t, child.RenderedValues, "child should have rendered values")
 	assert.Equal(t, "from-parent", child.RenderedValues["FOO"],
 		"inherited environments should make the parent's resolved FOO value visible to the child")
+}
+
+// TestSubhelmfileInherits_EnvironmentKubeContext is the regression test for issue #2847: a
+// sub-helmfile that inherits environments uses the parent environment's kubeContext for its
+// releases, and its own environment of the same name overrides it (as it does for values).
+func TestSubhelmfileInherits_EnvironmentKubeContext(t *testing.T) {
+	const parent = `
+environments:
+  prod:
+    kubeContext: prod-cluster
+---
+helmfiles:
+- path: myapp.yaml
+  inherits:
+  - environments
+`
+	const childRelease = `
+releases:
+- name: myapp
+  namespace: ns
+  chart: incubator/raw
+`
+
+	tests := []struct {
+		name string
+		// parent helmfile; empty means the default parent, which inherits environments
+		parent      string
+		child       string
+		kubeContext string
+		want        string
+	}{
+		{
+			name:  "parent environment kubeContext",
+			child: childRelease,
+			want:  "prod-cluster",
+		},
+		{
+			name: "child environment kubeContext overrides the parent's",
+			child: `
+environments:
+  prod:
+    kubeContext: child-cluster
+---
+` + childRelease,
+			want: "child-cluster",
+		},
+		{
+			name: "release kubeContext beats the inherited environment",
+			child: `
+releases:
+- name: myapp
+  namespace: ns
+  chart: incubator/raw
+  kubeContext: release-cluster
+`,
+			want: "release-cluster",
+		},
+		{
+			name:        "--kube-context beats the inherited environment",
+			child:       childRelease,
+			kubeContext: "cli-cluster",
+			want:        "cli-cluster",
+		},
+		{
+			name: "without inherits: the parent environment kubeContext is not applied",
+			parent: `
+environments:
+  prod:
+    kubeContext: prod-cluster
+---
+helmfiles:
+- path: myapp.yaml
+`,
+			// The child declares prod itself: without inherits it has no prod
+			// otherwise, and helmfile would skip it instead of templating it.
+			child: `
+environments:
+  prod: {}
+---
+` + childRelease,
+			want: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.parent == "" {
+				tt.parent = parent
+			}
+			files := map[string]string{
+				"/path/to/helmfile.yaml": tt.parent,
+				"/path/to/myapp.yaml":    tt.child,
+			}
+
+			helm := &exectest.Helm{
+				FailOnUnexpectedList: true,
+				FailOnUnexpectedDiff: true,
+				DiffMutex:            &sync.Mutex{},
+				ChartsMutex:          &sync.Mutex{},
+				ReleasesMutex:        &sync.Mutex{},
+			}
+
+			valsRuntime, err := vals.New(vals.Options{CacheSize: 32})
+			require.NoError(t, err)
+
+			app := appWithFs(&App{
+				OverrideHelmBinary:              DefaultHelmBinary,
+				fs:                              &ffs.FileSystem{Glob: filepath.Glob},
+				OverrideKubeContext:             tt.kubeContext,
+				DisableKubeVersionAutoDetection: true,
+				Env:                             "prod",
+				FileOrDir:                       "helmfile.yaml",
+				Logger:                          zap.NewNop().Sugar(),
+				helms: map[helmKey]helmexec.Interface{
+					createHelmKey("helm", tt.kubeContext): helm,
+				},
+				valsRuntime: valsRuntime,
+			}, files)
+
+			require.NoError(t, app.Template(applyConfig{concurrency: 1, logger: zap.NewNop().Sugar()}))
+			flags := []string{"--namespace", "ns"}
+			if tt.want != "" {
+				flags = append([]string{"--kube-context", tt.want}, flags...)
+			}
+			require.Equal(t, []exectest.Release{
+				{Name: "myapp", Flags: flags},
+			}, helm.Templated)
+		})
+	}
 }
