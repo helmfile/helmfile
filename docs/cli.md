@@ -582,7 +582,8 @@ helmfile print-env -e production
 ### write-values
 
 Use `helmfile write-values --set replicas=2` to override values in the generated YAML.
-The command merges the release values and any files passed with `--values`. Then it applies the release’s scalar and list `set` entries, CLI `--set` overrides, the release’s `setString` entries, and `set.file` entries, in that order.
+The command merges the release values and any files passed with `--values`. Then it applies the release’s scalar and list `set` entries, CLI `--set` overrides, the release’s `setString` entries, and `set.file` entries, in that order. A later step overrides an earlier one for the same key, matching the precedence of the `--set`, `--set-string` and `--set-file` flags that `helmfile template` passes to Helm.
+`ref+` and `secretref+` references in `set` and `setString` entries are resolved in the generated file, which must therefore be treated as sensitive, just like decrypted `secrets:` files.
 
 ### status
 

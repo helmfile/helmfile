@@ -8016,6 +8016,8 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 			{Name: "replicas", Value: "2"},
 			{Name: "image.tag", Value: "release-set"},
 			{Name: "labels", Values: []any{"one", "two,three"}},
+			// Escaped on the way out to the flag and unescaped by Helm's parser on the way back.
+			{Name: "regex", Value: `a\.b,c{d}`},
 			{Name: "payload", File: setFile},
 		},
 		SetStringValues: []SetValue{
@@ -8038,6 +8040,8 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 	}{
 		{name: "release set", replicas: 2, tag: "release-set"},
 		{
+			// Helm applies --set-string and --set-file after every --set, so the CLI cannot
+			// override them: payload stays the set.file content and precision stays "true".
 			name:     "CLI set overrides release set",
 			set:      []string{"replicas=4", "image.tag=override", "payload=ignored", "precision=false"},
 			replicas: 4,
@@ -8056,6 +8060,7 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 			var got struct {
 				Replicas  int
 				Labels    []string
+				Regex     string
 				Payload   string
 				Precision any
 				Image     struct {
@@ -8068,6 +8073,7 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 			assert.Equal(t, tt.tag, got.Image.Tag)
 			assert.Equal(t, "example", got.Image.Repository)
 			assert.Equal(t, []string{"one", "two,three"}, got.Labels)
+			assert.Equal(t, `a\.b,c{d}`, got.Regex)
 			assert.Equal(t, "001\n", got.Payload)
 			assert.Equal(t, "true", got.Precision)
 		})

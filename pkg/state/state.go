@@ -2831,6 +2831,12 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 	return nil
 }
 
+// applyWriteValuesSet applies the release's set, setString and set.file entries and the
+// CLI --set values onto merged, in the order Helm applies the corresponding flags:
+// --set, then --set-string, then --set-file. The entries are rendered into the exact
+// flags the release would pass to Helm and replayed with Helm's own strvals parser, so
+// the written values match what the release gets when templating. Secrets are resolved
+// (excludeSecrets is false): like decrypted `secrets:` files, the output is sensitive.
 func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, merged map[string]any) error {
 	flags, err := st.setFlags(release.SetValues, false)
 	if err != nil {
@@ -2845,7 +2851,7 @@ func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, 
 		case "--set-file":
 			files = append(files, pair[1])
 		default:
-			return fmt.Errorf("unexpected flag %q rendered from the set entries of release %s", pair[0], release.Name)
+			return fmt.Errorf("unexpected flag %q rendered from the set entries", pair[0])
 		}
 	}
 
@@ -2855,7 +2861,6 @@ func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, 
 		}
 	}
 
-	// Helm applies --set-string after --set and before --set-file.
 	stringFlags, err := st.setStringFlags(release.SetStringValues, false)
 	if err != nil {
 		return err
@@ -2877,7 +2882,8 @@ func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, 
 	return nil
 }
 
-// flagValues returns the value of every "name value" pair in flags.
+// flagValues returns the value of every "flag value" pair in flags, e.g. the --set-string
+// pairs rendered by setStringFlags.
 func flagValues(flags []string) []string {
 	values := make([]string, 0, len(flags)/2)
 	for pair := range slices.Chunk(flags, 2) {
