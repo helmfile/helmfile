@@ -2804,13 +2804,11 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 			}
 		}
 
-		if len(opts.Set) > 0 {
+		if len(release.SetValues) > 0 || len(release.SetStringValues) > 0 || len(opts.Set) > 0 {
 			// Normalize nested YAML maps to the string keys Helm's parser expects.
 			merged = maputil.DeepCopyMap(merged)
-			for _, value := range opts.Set {
-				if err := strvals.ParseInto(value, merged); err != nil {
-					return []error{fmt.Errorf("applying --set for release %s: %w", release.Name, err)}
-				}
+			if err := st.applyWriteValuesSet(release, opts.Set, merged); err != nil {
+				return []error{fmt.Errorf("applying set values for release %s: %w", release.Name, err)}
 			}
 		}
 
@@ -2831,6 +2829,67 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 	}
 
 	return nil
+}
+
+// applyWriteValuesSet applies the release's set, setString and set.file entries and the
+// CLI --set values onto merged, in the order Helm applies the corresponding flags:
+// --set, then --set-string, then --set-file. The entries are rendered into the exact
+// flags the release would pass to Helm and replayed with Helm's own strvals parser, so
+// the written values match what the release gets when templating. Secrets are resolved
+// (excludeSecrets is false): like decrypted `secrets:` files, the output is sensitive.
+func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, merged map[string]any) error {
+	flags, err := st.setFlags(release.SetValues, false)
+	if err != nil {
+		return err
+	}
+
+	var values, files []string
+	for pair := range slices.Chunk(flags, 2) {
+		switch pair[0] {
+		case "--set":
+			values = append(values, pair[1])
+		case "--set-file":
+			files = append(files, pair[1])
+		default:
+			return fmt.Errorf("unexpected flag %q rendered from the set entries", pair[0])
+		}
+	}
+
+	for _, value := range append(values, cliSet...) {
+		if err := strvals.ParseInto(value, merged); err != nil {
+			return err
+		}
+	}
+
+	stringFlags, err := st.setStringFlags(release.SetStringValues, false)
+	if err != nil {
+		return err
+	}
+	for _, value := range flagValues(stringFlags) {
+		if err := strvals.ParseIntoString(value, merged); err != nil {
+			return err
+		}
+	}
+
+	for _, file := range files {
+		if err := strvals.ParseIntoFile(file, merged, func(path []rune) (any, error) {
+			data, err := st.fs.ReadFile(string(path))
+			return string(data), err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// flagValues returns the value of every "flag value" pair in flags, e.g. the --set-string
+// pairs rendered by setStringFlags.
+func flagValues(flags []string) []string {
+	values := make([]string, 0, len(flags)/2)
+	for pair := range slices.Chunk(flags, 2) {
+		values = append(values, pair[1])
+	}
+	return values
 }
 
 type LintOpts struct {

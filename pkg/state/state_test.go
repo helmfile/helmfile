@@ -8008,6 +8008,8 @@ func TestHelmState_DiffReleases_FailedReleaseForcesUpgrade(t *testing.T) {
 
 func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 	dir := t.TempDir()
+	setFile := filepath.Join(dir, "payload.txt")
+	require.NoError(t, os.WriteFile(setFile, []byte("001\n"), 0600))
 	st := &HelmState{
 		RenderedValues: map[string]any{},
 		FilePath:       filepath.Join(dir, "helmfile.yaml"),
@@ -8017,6 +8019,18 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 	}
 	st.Releases = []ReleaseSpec{{
 		Name: "example",
+		SetValues: []SetValue{
+			{Name: "replicas", Value: "2"},
+			{Name: "image.tag", Value: "release-set"},
+			{Name: "labels", Values: []any{"one", "two,three"}},
+			// Escaped on the way out to the flag and unescaped by Helm's parser on the way back.
+			{Name: "regex", Value: `a\.b,c{d}`},
+			{Name: "payload", File: setFile},
+		},
+		SetStringValues: []SetValue{
+			{Name: "precision", Value: "true"},
+			{Name: "payload", Value: "ignored-string"},
+		},
 		Values: []any{map[string]any{
 			"replicas": 1,
 			"image":    map[string]any{"tag": "release", "repository": "example"},
@@ -8025,23 +8039,139 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 
 	additional := filepath.Join(dir, "additional.yaml")
 	require.NoError(t, os.WriteFile(additional, []byte("replicas: 3\n"), 0600))
-	output := filepath.Join(dir, "output.yaml")
-	require.Empty(t, st.WriteReleasesValues(nil, []string{additional}, &WriteValuesOpts{
-		Set:                []string{"replicas=2", "image.tag=override"},
-		OutputFileTemplate: output,
-	}))
+	for _, tt := range []struct {
+		name     string
+		set      []string
+		replicas int
+		tag      string
+	}{
+		{name: "release set", replicas: 2, tag: "release-set"},
+		{
+			// Helm applies --set-string and --set-file after every --set, so the CLI cannot
+			// override them: payload stays the set.file content and precision stays "true".
+			name:     "CLI set overrides release set",
+			set:      []string{"replicas=4", "image.tag=override", "payload=ignored", "precision=false"},
+			replicas: 4,
+			tag:      "override",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "output.yaml")
+			require.Empty(t, st.WriteReleasesValues(nil, []string{additional}, &WriteValuesOpts{
+				Set:                tt.set,
+				OutputFileTemplate: output,
+			}))
 
-	data, err := os.ReadFile(output)
-	require.NoError(t, err)
-	var got struct {
-		Replicas int
-		Image    struct {
-			Tag        string
-			Repository string
-		}
+			data, err := os.ReadFile(output)
+			require.NoError(t, err)
+			var got struct {
+				Replicas  int
+				Labels    []string
+				Regex     string
+				Payload   string
+				Precision any
+				Image     struct {
+					Tag        string
+					Repository string
+				}
+			}
+			require.NoError(t, yaml.Unmarshal(data, &got))
+			assert.Equal(t, tt.replicas, got.Replicas)
+			assert.Equal(t, tt.tag, got.Image.Tag)
+			assert.Equal(t, "example", got.Image.Repository)
+			assert.Equal(t, []string{"one", "two,three"}, got.Labels)
+			assert.Equal(t, `a\.b,c{d}`, got.Regex)
+			assert.Equal(t, "001\n", got.Payload)
+			assert.Equal(t, "true", got.Precision)
+		})
 	}
-	require.NoError(t, yaml.Unmarshal(data, &got))
-	assert.Equal(t, 2, got.Replicas)
-	assert.Equal(t, "override", got.Image.Tag)
-	assert.Equal(t, "example", got.Image.Repository)
+
+	t.Run("CLI set without release set entries", func(t *testing.T) {
+		dir := t.TempDir()
+		cliOnly := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(dir, "helmfile.yaml"),
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name: "cli-only",
+				Values: []any{map[string]any{
+					"replicas": 1,
+					"image":    map[string]any{"repository": "example"},
+				}},
+			}},
+		}
+
+		var got struct {
+			Replicas int
+			Image    struct {
+				Repository string
+			}
+		}
+		writeValuesOutput(t, cliOnly, WriteValuesOpts{Set: []string{"replicas=5"}}, &got)
+		assert.Equal(t, 5, got.Replicas)
+		assert.Equal(t, "example", got.Image.Repository)
+	})
+
+	t.Run("relative set file", func(t *testing.T) {
+		// `helmfile -f sub/dir/helmfile.yaml` stores sub/dir as basePath; set.file paths are relative to it.
+		basePath := filepath.Join(t.TempDir(), "sub", "dir")
+		require.NoError(t, os.MkdirAll(basePath, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(basePath, "payload.txt"), []byte("relative\n"), 0600))
+		relative := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(basePath, "helmfile.yaml"),
+			basePath:       basePath,
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name:      "relative",
+				SetValues: []SetValue{{Name: "payload", File: "payload.txt"}},
+			}},
+		}
+
+		var got struct {
+			Payload string
+		}
+		writeValuesOutput(t, relative, WriteValuesOpts{}, &got)
+		assert.Equal(t, "relative\n", got.Payload)
+	})
+
+	t.Run("missing set file", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(dir, "helmfile.yaml"),
+			basePath:       dir,
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name:      "missing-file",
+				SetValues: []SetValue{{Name: "payload", File: "payload.txt"}},
+			}},
+		}
+		output := filepath.Join(dir, "output.yaml")
+
+		errs := missing.WriteReleasesValues(nil, nil, &WriteValuesOpts{OutputFileTemplate: output})
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "applying set values for release missing-file")
+		assert.ErrorContains(t, errs[0], "payload.txt")
+		_, err := os.Stat(output)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+}
+
+// writeValuesOutput runs WriteReleasesValues without additional values files, writing
+// to a fresh output file, and decodes the YAML it wrote into got.
+func writeValuesOutput(t *testing.T, st *HelmState, opts WriteValuesOpts, got any) {
+	t.Helper()
+	opts.OutputFileTemplate = filepath.Join(t.TempDir(), "output.yaml")
+	require.Empty(t, st.WriteReleasesValues(nil, nil, &opts))
+
+	data, err := os.ReadFile(opts.OutputFileTemplate)
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(data, got))
 }
