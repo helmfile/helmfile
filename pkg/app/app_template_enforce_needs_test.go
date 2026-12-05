@@ -1,11 +1,11 @@
 package app
 
 import (
-	"strings"
 	"sync"
 	"testing"
 
 	"github.com/helmfile/vals"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/helmfile/helmfile/pkg/exectest"
@@ -13,67 +13,89 @@ import (
 	"github.com/helmfile/helmfile/pkg/helmexec"
 )
 
-func TestLint_EnforceNeedsAreInstalled(t *testing.T) {
-	run := func(t *testing.T, kubeContext, helmfile string) error {
+func TestTemplate_EnforceNeedsAreInstalled(t *testing.T) {
+	type testcase struct {
+		kubeContext  string
+		namespace    string
+		selectors    []string
+		includeNeeds bool
+		helmfile     string
+		// wantErr is a substring of the expected error; empty means the command must succeed.
+		wantErr string
+		// wantTemplated is the list of release names expected to be rendered on success.
+		wantTemplated []string
+	}
+
+	check := func(t *testing.T, tc testcase) {
 		t.Helper()
-		helm := &exectest.Helm{
+
+		var helm = &exectest.Helm{
 			DiffMutex:     &sync.Mutex{},
 			ChartsMutex:   &sync.Mutex{},
 			ReleasesMutex: &sync.Mutex{},
 		}
-		var lintErr error
+
+		var tmplErr error
 		runWithLogCapture(t, "debug", func(t *testing.T, logger *zap.SugaredLogger) {
 			t.Helper()
+
 			valsRuntime, err := vals.New(vals.Options{CacheSize: 32})
-			if err != nil {
-				t.Fatalf("unexpected error creating vals runtime: %v", err)
-			}
+			require.NoError(t, err)
+
 			app := appWithFs(&App{
 				OverrideHelmBinary:              DefaultHelmBinary,
 				fs:                              ffs.DefaultFileSystem(),
-				OverrideKubeContext:             kubeContext,
+				OverrideKubeContext:             tc.kubeContext,
 				DisableKubeVersionAutoDetection: true,
 				Env:                             "default",
 				Logger:                          logger,
 				helms: map[helmKey]helmexec.Interface{
-					createHelmKey("helm", kubeContext): helm,
+					createHelmKey("helm", tc.kubeContext): helm,
 				},
 				valsRuntime: valsRuntime,
-			}, map[string]string{"/path/to/helmfile.yaml": helmfile})
+				Selectors:   tc.selectors,
+			}, map[string]string{"/path/to/helmfile.yaml": tc.helmfile})
 
-			lintErr = app.Lint(applyConfig{
+			if tc.namespace != "" {
+				app.Namespace = tc.namespace
+			}
+
+			tmplErr = app.Template(applyConfig{
+				// concurrency must be 1 when log output is captured, otherwise the test becomes non-deterministic.
 				concurrency:              1,
 				logger:                   logger,
 				enforceNeedsAreInstalled: true,
-				skipNeeds:                true,
+				includeNeeds:             tc.includeNeeds,
+				// skipNeeds mirrors the `template` CLI default; the enforcement above applies regardless of it.
+				skipNeeds: !tc.includeNeeds,
 			})
 		})
-		return lintErr
+
+		if tc.wantErr != "" {
+			require.ErrorContains(t, tmplErr, tc.wantErr)
+			return
+		}
+
+		require.NoError(t, tmplErr)
+		templated := make([]string, 0, len(helm.Templated))
+		for _, r := range helm.Templated {
+			templated = append(templated, r.Name)
+		}
+		require.Equal(t, tc.wantTemplated, templated)
 	}
 
-	const want = "has a transitive dependency disabled marked as installed=false"
+	const plain = `
+releases:
+- name: disabled
+  chart: incubator/raw
+  installed: false
+- name: app
+  chart: incubator/raw
+  needs:
+  - disabled
+`
 
-	cases := []struct {
-		name        string
-		kubeContext string
-		helmfile    string
-	}{
-		{
-			name: "no namespace and no kube context",
-			helmfile: `
-releases:
-- name: disabled
-  chart: incubator/raw
-  installed: false
-- name: app
-  chart: incubator/raw
-  needs:
-  - disabled
-`,
-		},
-		{
-			name: "releases have a namespace",
-			helmfile: `
+	const namespaced = `
 releases:
 - name: disabled
   chart: incubator/raw
@@ -84,10 +106,26 @@ releases:
   namespace: kube-system
   needs:
   - disabled
-`,
-		},
-		{
-			name: "need written as namespace/name",
+`
+
+	const appNeedsDisabled = "Release app has a transitive dependency disabled marked as installed=false"
+
+	t.Run("no namespace and no kube context", func(t *testing.T) {
+		check(t, testcase{
+			helmfile: plain,
+			wantErr:  appNeedsDisabled,
+		})
+	})
+
+	t.Run("releases have a namespace", func(t *testing.T) {
+		check(t, testcase{
+			helmfile: namespaced,
+			wantErr:  appNeedsDisabled,
+		})
+	})
+
+	t.Run("need written as namespace/name", func(t *testing.T) {
+		check(t, testcase{
 			helmfile: `
 releases:
 - name: disabled
@@ -99,29 +137,124 @@ releases:
   needs:
   - kube-system/disabled
 `,
-		},
-		{
-			name:        "kube context set",
+			wantErr: appNeedsDisabled,
+		})
+	})
+
+	t.Run("kube context set", func(t *testing.T) {
+		check(t, testcase{
 			kubeContext: "default",
+			helmfile:    plain,
+			wantErr:     appNeedsDisabled,
+		})
+	})
+
+	t.Run("kube context and namespace set", func(t *testing.T) {
+		check(t, testcase{
+			kubeContext: "default",
+			helmfile:    namespaced,
+			wantErr:     appNeedsDisabled,
+		})
+	})
+
+	t.Run("namespace override", func(t *testing.T) {
+		check(t, testcase{
+			namespace: "override-ns",
+			helmfile:  plain,
+			wantErr:   appNeedsDisabled,
+		})
+	})
+
+	t.Run("transitive need with namespace", func(t *testing.T) {
+		check(t, testcase{
 			helmfile: `
 releases:
 - name: disabled
   chart: incubator/raw
+  namespace: kube-system
   installed: false
-- name: app
+- name: mid
   chart: incubator/raw
+  namespace: kube-system
   needs:
   - disabled
+- name: app
+  chart: incubator/raw
+  namespace: kube-system
+  needs:
+  - mid
 `,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := run(t, tc.kubeContext, tc.helmfile)
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Errorf("expected error containing %q, got: %v", want, err)
-			}
+			wantErr: "Release mid has a transitive dependency disabled marked as installed=false",
 		})
-	}
+	})
+
+	t.Run("selected release with include-needs", func(t *testing.T) {
+		check(t, testcase{
+			selectors:    []string{"name=app"},
+			includeNeeds: true,
+			helmfile:     namespaced,
+			wantErr:      appNeedsDisabled,
+		})
+	})
+
+	t.Run("same name in different namespaces is not conflated", func(t *testing.T) {
+		check(t, testcase{
+			// Only top is rendered, so a(ns1) and a(ns2) are only reached through top's traversal.
+			// Visiting a(ns2) via ns2/x must not mark a(ns1) as visited, otherwise the needs of
+			// a(ns1), and therefore the disabled release it needs, are never examined.
+			selectors: []string{"name=top"},
+			helmfile: `
+releases:
+- name: disabled
+  chart: incubator/raw
+  namespace: ns1
+  installed: false
+- name: a
+  chart: incubator/raw
+  namespace: ns1
+  needs:
+  - disabled
+- name: a
+  chart: incubator/raw
+  namespace: ns2
+- name: x
+  chart: incubator/raw
+  namespace: ns2
+  needs:
+  - a
+- name: y
+  chart: incubator/raw
+  namespace: ns1
+  needs:
+  - a
+- name: top
+  chart: incubator/raw
+  needs:
+  - ns2/x
+  - ns1/y
+`,
+			wantErr: "Release a has a transitive dependency disabled marked as installed=false",
+		})
+	})
+
+	t.Run("need on an installed release sharing a name with a disabled one", func(t *testing.T) {
+		check(t, testcase{
+			helmfile: `
+releases:
+- name: db
+  chart: incubator/raw
+  namespace: ns2
+  installed: false
+- name: db
+  chart: incubator/raw
+  namespace: ns1
+- name: app
+  chart: incubator/raw
+  namespace: ns1
+  needs:
+  - db
+`,
+			wantTemplated: []string{"db", "app"},
+		})
+	})
 }
