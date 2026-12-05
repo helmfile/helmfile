@@ -17,6 +17,11 @@
 ### Deprecated
 
 - The label key `dir` is now reserved for the `dir=` selector. User-defined `dir` labels in `commonLabels` or release `labels` log a warning and are ignored for selector matching; they will be rejected with an error in a future release (#2609)
+- Resolving a relative path declared in a base helmfile from the directory of the helmfile that includes it is deprecated. Paths now resolve from the base's own directory; a path that only exists next to the including helmfile still works but logs a deprecation warning (#2921)
+
+### Fixed
+
+- Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the top-level `values`; the `helmfiles` path) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
 
 ### Fixed
 
