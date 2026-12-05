@@ -367,10 +367,11 @@ by the model, not as a directive.
   noticeable latency. Caching across loads would require touching core code,
   which doctor intentionally avoids. In the unconfigured path (no LLM),
   the cost equals plain `helmfile diff`.
-- **`--log-output stdout`**: if you point helmfile's logger at stdout (via
-  `--log-output stdout`), log lines will be captured alongside the diff and
-  sent to the LLM. Doctor warns when it detects this configuration. Prefer
-  the default (stderr) when running doctor.
+- **Logger on stdout**: the `helmfile` CLI always logs to stderr. If you
+  embed helmfile as a Go library and set `GlobalOptions.LogOutput` to
+  `os.Stdout`, log lines will be captured alongside the diff and sent to the
+  LLM. Doctor warns when it detects this configuration. Keep the default
+  (stderr) when running doctor.
 
 #### Examples
 
