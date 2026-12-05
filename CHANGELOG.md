@@ -21,7 +21,7 @@
 
 ### Fixed
 
-- Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the `helmfiles` path; `defaultValues`) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
+- Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the top-level `values`; the `helmfiles` path) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
 
 ## [1.4.1] - 2026-03-03
 

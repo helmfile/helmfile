@@ -92,6 +92,30 @@ environments:
 	assert.Empty(t, basePathWarnings(warnings))
 }
 
+func TestBasePaths_DefaultValuesRelativeToTheBase(t *testing.T) {
+	st, warnings := loadWithBases(t, map[string]string{
+		"/path/to/helmfile.yaml": `
+bases:
+- shared/base.yaml
+---
+releases:
+- name: main
+  chart: stable/main
+`,
+		"/path/to/shared/base.yaml": `
+values:
+- values/defaults.yaml
+- inline: value
+`,
+		"/path/to/shared/values/defaults.yaml": `greeting: from-default-values
+`,
+	})
+
+	assert.Equal(t, "from-default-values", st.RenderedValues["greeting"])
+	assert.Equal(t, "value", st.RenderedValues["inline"])
+	assert.Empty(t, basePathWarnings(warnings))
+}
+
 func TestBasePaths_LegacyPathRelativeToTheIncludingHelmfileWarns(t *testing.T) {
 	st, warnings := loadWithBases(t, map[string]string{
 		"/path/to/helmfile.yaml": `

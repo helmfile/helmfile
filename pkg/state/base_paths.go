@@ -47,8 +47,10 @@ type basePathRebaser struct {
 	baseFileDir string
 	// warned lists the paths already reported as resolved from the including
 	// helmfile's directory, so that a path repeated in several fields is
-	// reported once. The methods below take the rebaser by value, so the map
-	// is created when the rebaser is.
+	// reported once. The methods below take the rebaser by value; the map is
+	// created once, with the rebaser, and shared by every copy. A base split
+	// into several "---" documents is parsed one document at a time, each
+	// with its own rebaser, so a path is reported once per document.
 	warned map[string]bool
 }
 
