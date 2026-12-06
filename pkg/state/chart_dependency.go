@@ -112,18 +112,28 @@ func (d *ResolvedDependencies) Get(chart, versionConstraint string) (string, err
 
 	deps, exists := d.deps[chart]
 	if exists {
+		constraint, err := semver.NewConstraint(versionConstraint)
+		if err != nil {
+			return "", err
+		}
+
+		// A chart is locked at several versions when releases reference it with
+		// different constraints, and one constraint can be satisfied by a version
+		// locked for another release. helm resolves a dependency to the highest
+		// version satisfying its constraint, so pick the highest one here as well
+		// instead of the one that happens to be listed first in the lock file.
+		var highest *semver.Version
 		for _, dep := range deps {
-			constraint, err := semver.NewConstraint(versionConstraint)
-			if err != nil {
-				return "", err
-			}
 			version, err := semver.NewVersion(dep.Version)
 			if err != nil {
 				return "", err
 			}
-			if constraint.Check(version) {
-				return dep.Version, nil
+			if constraint.Check(version) && (highest == nil || version.GreaterThan(highest)) {
+				highest = version
 			}
+		}
+		if highest != nil {
+			return highest.Original(), nil
 		}
 	}
 	return "", fmt.Errorf("no resolved dependency found for \"%s\", running \"helmfile deps\" may resolve the issue", chart)
