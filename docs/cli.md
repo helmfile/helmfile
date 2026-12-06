@@ -181,8 +181,6 @@ helmfile sync --timeout 900 --wait --wait-for-jobs
 helmfile sync --selector tier=backend --timeout 1200
 ```
 
-For Helm 2.9+ you can use a username and password to authenticate to a remote repository.
-
 ### deps
 
 The `helmfile deps` sub-command locks your helmfile state and local charts dependencies.
@@ -204,9 +202,7 @@ To bring in chart updates systematically, it would also be a good idea to run `h
 The `helmfile diff` sub-command executes the [helm-diff](https://github.com/databus23/helm-diff) plugin across all of
 the charts/releases defined in the manifest.
 
-To supply the diff functionality Helmfile needs the [helm-diff](https://github.com/databus23/helm-diff) plugin v2.9.0+1 or greater installed. For Helm 2.3+
-you should be able to simply execute `helm plugin install https://github.com/databus23/helm-diff`. For more details
-please look at their [documentation](https://github.com/databus23/helm-diff#helm-diff-plugin).
+To supply the diff functionality, Helmfile needs the [helm-diff](https://github.com/databus23/helm-diff) plugin installed. Run [`helmfile init`](#init) to install the recommended version, or see the [helm-diff documentation](https://github.com/databus23/helm-diff#helm-diff-plugin) for more details.
 
 #### Notable diff flags
 
@@ -431,9 +427,7 @@ If `--skip-charts` flag is not set, destroy would prepare all releases, by fetch
 
 The `secrets` parameter in a `helmfile.yaml` causes the [helm-secrets](https://github.com/jkroepke/helm-secrets) plugin to be executed to decrypt the file.
 
-To supply the secret functionality Helmfile needs the `helm secrets` plugin installed. For Helm 2.3+
-you should be able to simply execute `helm plugin install https://github.com/jkroepke/helm-secrets
-`.
+To supply the secret functionality, Helmfile needs the `helm secrets` plugin installed. Run [`helmfile init`](#init) to install the recommended version.
 
 ### test
 
