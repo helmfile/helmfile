@@ -167,6 +167,9 @@ dependencies of any referenced local charts.
 * `--timeout SECONDS` - Override the default timeout for all releases in this sync operation. This takes precedence over `helmDefaults.timeout` and per-release `timeout` settings.
 * `--wait` - Override the default wait behavior for all releases
 * `--wait-for-jobs` - Override the default wait-for-jobs behavior for all releases
+* `--hide-notes` - Pass `--hide-notes` to `helm upgrade` to suppress chart notes. Requires Helm 3.16.0 or later; ignored on older versions.
+* `--take-ownership` - Pass `--take-ownership` to `helm upgrade` for all releases so Helm takes ownership of existing resources not managed by the release. Requires Helm 3.17.0 or later; ignored on older versions. It can also be enabled with [`helmDefaults.takeOwnership`](configuration.md#additional-helmdefaults-fields) or the per-release [`takeOwnership`](configuration.md#additional-release-fields) field.
+* `--server-side true|false|auto` - Pass `--server-side` to `helm upgrade`. Helm 4 only; ignored on Helm 3. The per-release [`serverSide`](configuration.md#additional-release-fields) field takes precedence over this flag, which takes precedence over [`helmDefaults.serverSide`](configuration.md#additional-helmdefaults-fields).
 
 Examples:
 
@@ -208,6 +211,8 @@ To supply the diff functionality, Helmfile needs the [helm-diff](https://github.
 
 * `--skip-diff-on-install` — skip running `helm diff` entirely for releases that are not yet installed. The release is treated as changed and will be synced on `apply` without showing a diff.
 * `--skip-diff-validation-on-install` — for releases that are not yet installed, pass `--disable-validation` to `helm diff` so the diff is shown without K8s API server validation. Useful when a chart bundles CRDs and CRs together: the CRs would fail API validation before the CRDs are installed. This is the CLI-flag equivalent of the per-release `disableValidationOnInstall` field.
+* `--take-ownership` — pass `--take-ownership` to `helm diff upgrade`. As in [`sync`](#sync), it can also be enabled with `helmDefaults.takeOwnership` or the per-release `takeOwnership` field. Requires helm-diff v3.11.0 or later.
+* `--server-side true|false|auto` — pass `--server-side` to `helm diff upgrade`, using the same precedence as [`sync`](#sync). Helm 4 only; ignored on Helm 3. Requires helm-diff v3.15.10 or later.
 
 ### doctor
 
@@ -411,6 +416,8 @@ llm:
 ### apply
 
 The `helmfile apply` sub-command begins by executing `diff`. If `diff` finds that there is any changes, `sync` is executed. Adding `--interactive` instructs Helmfile to request your confirmation before `sync`.
+
+`apply` passes `--take-ownership` and `--server-side` to both the `diff` and `sync` steps, and `--hide-notes` to the `sync` step. See [sync](#sync) and [diff](#diff) for details and version requirements.
 
 An expected use-case of `apply` is to schedule it to run periodically, so that you can auto-fix skews between the desired and the current state of your apps running on Kubernetes clusters.
 
