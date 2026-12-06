@@ -4090,16 +4090,20 @@ type DependencyError struct {
 	Dependency ReleaseSpec
 }
 
-// hasTransitiveDependencyWithInstallFalse checks if a release has a transitive dependency with Install set to false.
+// HasTransitiveDependencyWithInstalledFalse walks the transitive needs of the release and returns a
+// DependencyError for the first release found with installed: false, or nil if there is none.
+// The visited map is keyed by release ID so that releases sharing a name are not conflated.
 func (st *HelmState) HasTransitiveDependencyWithInstalledFalse(release ReleaseSpec, visited map[string]bool) *DependencyError {
-	if visited[release.Name] {
+	id := ReleaseToID(&release)
+	if visited[id] {
 		return nil
 	}
-	visited[release.Name] = true
+	visited[id] = true
 
 	for _, dep := range release.Needs {
 		for _, r := range st.Releases {
-			if r.Name == dep {
+			// Needs are rewritten into release IDs by ApplyOverrides, so compare them as such.
+			if ReleaseToID(&r) == dep {
 				if r.Installed != nil && !*r.Installed {
 					return &DependencyError{Release: release, Dependency: r}
 				}
