@@ -250,6 +250,43 @@ func TestGetUnresolvedDependenciess(t *testing.T) {
 	}
 }
 
+func TestResolvedDependenciesGet(t *testing.T) {
+	// The same chart is locked at several versions when releases reference it
+	// with different constraints. Entries are listed in the order helm resolved
+	// them, i.e. the order of the releases, so an older pin can come first.
+	locked := []string{"1.2.3", "2.0.0", "1.2.9"}
+
+	tests := []struct {
+		name       string
+		constraint string
+		want       string
+		wantErr    bool
+	}{
+		{name: "no version", constraint: "", want: "2.0.0"},
+		{name: "wildcard", constraint: "*", want: "2.0.0"},
+		{name: "range", constraint: "~1.2", want: "1.2.9"},
+		{name: "upper bound", constraint: "<2.0.0", want: "1.2.9"},
+		{name: "exact pin", constraint: "1.2.3", want: "1.2.3"},
+		{name: "no locked version satisfies", constraint: "3.0.0", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolved := &ResolvedDependencies{deps: map[string][]ResolvedChartDependency{}}
+			for _, v := range locked {
+				require.NoError(t, resolved.add(ResolvedChartDependency{ChartName: "envoy", Version: v}))
+			}
+
+			got, err := resolved.Get("envoy", tt.constraint)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestChartDependenciesAlias(t *testing.T) {
 	type testCase struct {
 		releaseName string

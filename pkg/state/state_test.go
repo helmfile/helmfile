@@ -3818,6 +3818,51 @@ generated: 2023-08-01T23:04:02Z
 		"old lock file with full-path name should still resolve via backward-compat fallback")
 }
 
+func TestHelmState_ResolveDeps_SameChartPinnedAndUnpinned(t *testing.T) {
+	logger := helmexec.NewLogger(io.Discard, "debug")
+
+	// What `helmfile deps` writes for the releases below: one entry per distinct
+	// version, in the order of the releases.
+	lockContent := `version: 1.1.0
+dependencies:
+- name: elasticsearch
+  repository: https://helm.elastic.co/
+  version: 7.17.3
+- name: elasticsearch
+  repository: https://helm.elastic.co/
+  version: 8.5.1
+digest: sha256:abc123
+generated: 2024-09-12T20:26:45Z
+`
+
+	state := &HelmState{
+		basePath: "/src",
+		FilePath: "/src/helmfile.yaml",
+		Releases: []ReleaseSpec{
+			{Name: "elasticsearch7", Chart: "elastic/elasticsearch", Version: "7.17.3"},
+			{Name: "elasticsearch8", Chart: "elastic/elasticsearch", Version: "8.5.1"},
+			{Name: "elasticsearchempty", Chart: "elastic/elasticsearch"},
+		},
+		Repositories: []RepositorySpec{
+			{Name: "elastic", URL: "https://helm.elastic.co/"},
+		},
+		logger: logger,
+	}
+
+	fs := testhelper.NewTestFs(map[string]string{
+		"/src/helmfile.lock": lockContent,
+	})
+	fs.Cwd = "/src"
+	state = injectFs(state, fs)
+
+	resolved, err := state.ResolveDeps()
+	require.NoError(t, err)
+	assert.Equal(t, "7.17.3", resolved.Releases[0].Version)
+	assert.Equal(t, "8.5.1", resolved.Releases[1].Version)
+	assert.Equal(t, "8.5.1", resolved.Releases[2].Version,
+		"a release without a version must get the latest locked version, not another release's older pin")
+}
+
 func TestHelmState_ResolveDeps_NoLockFile(t *testing.T) {
 	logger := helmexec.NewLogger(io.Discard, "debug")
 	state := &HelmState{
