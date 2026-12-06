@@ -4353,6 +4353,13 @@ func (st *HelmState) getKubeContext(release *ReleaseSpec) string {
 	return ""
 }
 
+// DefaultKubeContext returns the kube-context used by releases that do not set their own
+// kubeContext: --kube-context (or the top-level kubeContext), then the environment's kubeContext,
+// then helmDefaults.kubeContext. It returns an empty string when none is set.
+func (st *HelmState) DefaultKubeContext() string {
+	return st.getKubeContext(&ReleaseSpec{})
+}
+
 func (st *HelmState) kubeConnectionFlags(release *ReleaseSpec) []string {
 	flags := []string{}
 	if kubeContext := st.getKubeContext(release); kubeContext != "" {
