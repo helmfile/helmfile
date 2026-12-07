@@ -4,7 +4,6 @@
 
 ```
 Declaratively deploy your Kubernetes manifests, Kustomize configs, and Charts as Helm releases in one shot
-V1 mode = false
 YAML library = go.yaml.in/yaml/v3
 
 Usage:
@@ -13,17 +12,19 @@ Usage:
 Available Commands:
   apply        Apply all resources from state file only when there are changes
   build        Build all resources from state file
-  create       Create a helmfile deployment project scaffold
   cache        Cache management
   completion   Generate the autocompletion script for the specified shell
+  create       Create a helmfile deployment project scaffold
   deps         Update charts based on their requirements
   destroy      Destroys and then purges releases
   diff         Diff releases defined in state file
+  doctor       AI-assisted diff analysis: summarize changes and flag risks
   fetch        Fetch charts from state file
   help         Help about any command
   init         Initialize the helmfile, includes version checking and installation of helm and plug-ins
   lint         Lint charts from state file (helm lint)
   list         List releases defined in state file
+  print-env    Print parsed environment configuration
   repos        Add chart repositories defined in state file
   show-dag     It prints a table with 3 columns, GROUP, RELEASE, and DEPENDENCIES. GROUP is the unsigned, monotonically increasing integer starting from 1. All the releases with the same GROUP are deployed concurrently. Everything in GROUP 2 starts being deployed only after everything in GROUP 1 got successfully deployed. RELEASE is the release that belongs to the GROUP. DEPENDENCIES is the list of releases that the RELEASE depends on. It should always be empty for releases in GROUP 1. DEPENDENCIES for a release in GROUP 2 should have some or all dependencies appeared in GROUP 1. It can be "some" because Helmfile simplifies the DAGs of releases into a DAG of groups, so that Helmfile always produce a single DAG for everything written in helmfile.yaml, even when there are technically two or more independent DAGs of releases in it.
   status       Retrieve status of releases in state file
@@ -35,40 +36,48 @@ Available Commands:
   write-values Write values files for releases. Similar to `helmfile template`, write values files instead of manifests.
 
 Flags:
-      --allow-no-matching-release             Do not exit with an error code if the provided selector has no matching releases.
-  -c, --chart string                          Set chart. Uses the chart set in release by default, and is available in template as {{ .Chart }}
-      --color                                 Output with color
-      --debug                                 Enable verbose output for Helm and set log-level to debug, this disables --quiet/-q effect. Overrides "HELMFILE_DEBUG" OS environment variable when specified
-      --disable-force-update                  do not force helm repos to update when executing "helm repo add"
-      --enable-live-output                    Show live output from the Helm binary Stdout/Stderr into Helmfile own Stdout/Stderr.
-                                              It only applies for the Helm CLI commands, Stdout/Stderr for Hooks are still displayed only when it's execution finishes.
-  -e, --environment string                    specify the environment name. Overrides "HELMFILE_ENVIRONMENT" OS environment variable when specified. defaults to "default"
-  -f, --file helmfile.yaml                    load config from file or directory. defaults to "helmfile.yaml" or "helmfile.yaml.gotmpl" or "helmfile.d" (means "helmfile.d/*.yaml" or "helmfile.d/*.yaml.gotmpl") in this preference. Specify - to load the config from the standard input.
-  -b, --helm-binary string                    Path to the helm binary. Overrides "HELMFILE_HELM_BINARY" OS environment variable when specified (default "helm")
-  -h, --help                                  help for helmfile
-  -i, --interactive                           Request confirmation before attempting to modify clusters
-      --kube-context string                   Set kubectl context. Overrides "HELMFILE_KUBE_CONTEXT" OS environment variable when specified. Uses current kubectl context by default
-  -k, --kustomize-binary string               Path to the kustomize binary. Overrides "HELMFILE_KUSTOMIZE_BINARY" OS environment variable when specified (default "kustomize")
-      --log-level string                      Set log level. Overrides "HELMFILE_LOG_LEVEL" OS environment variable when specified (default "info")
-  -n, --namespace string                      Set namespace. Overrides "HELMFILE_NAMESPACE" OS environment variable when specified. Uses the namespace set in the context by default, and is available in templates as {{ .Namespace }}
-      --no-color                              Output without color. Overrides "HELMFILE_NO_COLOR" and "NO_COLOR" OS environment variables when specified
-      --otel-tracing                          Enable OpenTelemetry tracing (experimental).
-                                              Configure the exporter with standard OTEL_* environment variables (e.g. OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_TRACES_EXPORTER).
-                                              Overrides "HELMFILE_OTEL_TRACING" OS environment variable when specified. See docs/otel.md
-  -q, --quiet                                 Silence output. Equivalent to log-level warn. Overrides "HELMFILE_QUIET" OS environment variable when specified
-      --repo-retries int                      Number of times to retry "helm repo add/update" and "helm registry login" on failure, with exponential backoff (1s, 2s, 4s, ..., capped at 30s). Set to 0 to disable retries. Overrides "HELMFILE_REPO_RETRIES" OS environment variable when specified
-  -l, --selector stringArray                  Only run using the releases that match labels. Labels can take the form of foo=bar or foo!=bar.
-                                              A release must match all labels in a group in order to be used. Multiple groups can be specified at once.
-                                              "--selector tier=frontend,tier!=proxy --selector tier=backend" will match all frontend, non-proxy releases AND all backend releases.
-                                              The name of a release can be used as a label: "--selector name=myrelease".
-                                              The "dir" key matches by directory prefix of the defining helmfile and skips non-matching sub-helmfiles; see https://helmfile.readthedocs.io/en/latest/#the-dir-selector
-      --skip-deps                             skip running "helm repo update" and "helm dependency build"
-      --state-values-file stringArray         specify state values in a YAML file. Used to override .Values within the helmfile template (not values template).
-      --state-values-set stringArray          set state values on the command line (can specify multiple or separate values with commas: key1=val1,key2=val2). Used to override .Values within the helmfile template (not values template).
-      --state-values-set-string stringArray   set state STRING values on the command line (can specify multiple or separate values with commas: key1=val1,key2=val2). Used to override .Values within the helmfile template (not values template).
-      --sequential-helmfiles                   Process helmfile.d files sequentially in alphabetical order instead of in parallel
-      --strip-args-values-on-exit-error       Strip the potential secret values of the helm command args contained in a helmfile error message (default true)
-  -v, --version                               version for helmfile
+      --allow-failed-releases[=true|false]             continue preparing charts for other releases when chart preparation fails for a release; failed releases are skipped and all failures are reported at the end
+      --allow-no-matching-release[=true|false]         Do not exit with an error code if the provided selector has no matching releases.
+  -c, --chart string                                   Set chart. Uses the chart set in release by default, and is available in template as {{ .Chart }}
+      --color[=true|false]                             Output with color
+      --debug[=true|false]                             Enable verbose output for Helm and set log-level to debug, this disables --quiet/-q effect. Overrides "HELMFILE_DEBUG" OS environment variable when specified
+      --disable-force-update[=true|false]              do not force helm repos to update when executing "helm repo add" (Helm 3 only)
+      --enable-live-output[=true|false]                Show live output from the Helm binary Stdout/Stderr into Helmfile own Stdout/Stderr.
+                                                       It only applies for the Helm CLI commands, Stdout/Stderr for Hooks are still displayed only when it's execution finishes.
+      --enforce-plugin-verification[=true|false]       fail plugin installation if verification is not supported (for security purposes)
+  -e, --environment string                             specify the environment name. Overrides "HELMFILE_ENVIRONMENT" OS environment variable when specified. defaults to "default"
+  -f, --file helmfile.yaml                             load config from file or directory. defaults to "helmfile.yaml" or "helmfile.yaml.gotmpl" or "helmfile.d" (means "helmfile.d/*.yaml" or "helmfile.d/*.yaml.gotmpl") in this preference. Specify - to load the config from the standard input.
+  -b, --helm-binary string                             Path to the helm binary. Overrides "HELMFILE_HELM_BINARY" OS environment variable when specified (default "helm")
+  -h, --help[=true|false]                              help for helmfile
+  -i, --interactive[=true|false]                       Request confirmation before attempting to modify clusters
+      --kube-context string                            Set kubectl context. Overrides "HELMFILE_KUBE_CONTEXT" OS environment variable when specified. Uses current kubectl context by default
+      --kubeconfig string                              Use a particular kubeconfig file
+  -k, --kustomize-binary string                        Path to the kustomize binary. Overrides "HELMFILE_KUSTOMIZE_BINARY" OS environment variable when specified (default "kustomize")
+      --log-level string                               Set log level. Overrides "HELMFILE_LOG_LEVEL" OS environment variable when specified (default "info")
+  -n, --namespace string                               Set namespace. Overrides "HELMFILE_NAMESPACE" OS environment variable when specified. Uses the namespace set in the context by default, and is available in templates as {{ .Namespace }}
+      --no-color[=true|false]                          Output without color. Overrides "HELMFILE_NO_COLOR" and "NO_COLOR" OS environment variables when specified
+      --oci-plain-http[=true|false]                    use plain HTTP for OCI registries (required for local/insecure registries in Helm 4)
+      --otel-tracing[=true|false]                      Enable OpenTelemetry tracing and metrics (experimental).
+                                                       Configure exporters with standard OTEL_* environment variables (e.g. OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_TRACES_EXPORTER, OTEL_METRICS_EXPORTER).
+                                                       Overrides "HELMFILE_OTEL_TRACING" OS environment variable when specified. See docs/otel.md
+  -q, --quiet[=true|false]                             Silence output. Equivalent to log-level warn. Overrides "HELMFILE_QUIET" OS environment variable when specified
+      --repo-retries int                               Number of times to retry "helm repo add/update" and "helm registry login" on failure, with exponential backoff (1s, 2s, 4s, ..., capped at 30s). Set to 0 to disable retries. Overrides "HELMFILE_REPO_RETRIES" OS environment variable when specified
+  -l, --selector stringArray                           Only run using the releases that match labels. Labels can take the form of foo=bar or foo!=bar.
+                                                       A release must match all labels in a group in order to be used. Multiple groups can be specified at once.
+                                                       "--selector tier=frontend,tier!=proxy --selector tier=backend" will match all frontend, non-proxy releases AND all backend releases.
+                                                       The name of a release can be used as a label: "--selector name=myrelease".
+                                                       The "dir" key matches by directory prefix of the defining helmfile and skips non-matching sub-helmfiles; see https://helmfile.readthedocs.io/en/latest/#the-dir-selector
+      --sequential-helmfiles[=true|false]              Process helmfile.d files sequentially in alphabetical order instead of in parallel.
+                                                       Useful when file order matters for dependencies (e.g., databases before applications).
+                                                       When processing multiple files, paths are resolved without changing the process working directory,
+                                                       so relative environment variables like KUBECONFIG work correctly.
+      --skip-deps[=true|false]                         skip running "helm repo update" and "helm dependency build"
+      --skip-refresh[=true|false]                      skip running "helm repo update"
+      --state-values-file stringArray                  specify state values in a YAML file. Used to override .Values within the helmfile template (not values template).
+      --state-values-set stringArray                   set state values on the command line (can specify multiple or separate values with commas: key1=val1,key2=val2; escape a comma in a value with \,). Used to override .Values within the helmfile template (not values template).
+      --state-values-set-string stringArray            set state STRING values on the command line (can specify multiple or separate values with commas: key1=val1,key2=val2; escape a comma in a value with \,). Used to override .Values within the helmfile template (not values template).
+      --strip-args-values-on-exit-error[=true|false]   Strip the potential secret values of the helm command args contained in a helmfile error message (default true)
+  -v, --version[=true|false]                           version for helmfile
 
 Use "helmfile [command] --help" for more information about a command.
 ```
@@ -158,6 +167,9 @@ dependencies of any referenced local charts.
 * `--timeout SECONDS` - Override the default timeout for all releases in this sync operation. This takes precedence over `helmDefaults.timeout` and per-release `timeout` settings.
 * `--wait` - Override the default wait behavior for all releases
 * `--wait-for-jobs` - Override the default wait-for-jobs behavior for all releases
+* `--hide-notes` - Pass `--hide-notes` to `helm upgrade` to suppress chart notes. Requires Helm 3.16.0 or later; ignored on older versions.
+* `--take-ownership` - Pass `--take-ownership` to `helm upgrade` for all releases so Helm takes ownership of existing resources not managed by the release. Requires Helm 3.17.0 or later; ignored on older versions. It can also be enabled with [`helmDefaults.takeOwnership`](configuration.md#additional-helmdefaults-fields) or the per-release [`takeOwnership`](configuration.md#additional-release-fields) field.
+* `--server-side true|false|auto` - Pass `--server-side` to `helm upgrade`. Helm 4 only; ignored on Helm 3. The per-release [`serverSide`](configuration.md#additional-release-fields) field takes precedence over this flag, which takes precedence over [`helmDefaults.serverSide`](configuration.md#additional-helmdefaults-fields).
 
 Examples:
 
@@ -171,8 +183,6 @@ helmfile sync --timeout 900 --wait --wait-for-jobs
 # Target specific releases with custom timeout
 helmfile sync --selector tier=backend --timeout 1200
 ```
-
-For Helm 2.9+ you can use a username and password to authenticate to a remote repository.
 
 ### deps
 
@@ -195,14 +205,14 @@ To bring in chart updates systematically, it would also be a good idea to run `h
 The `helmfile diff` sub-command executes the [helm-diff](https://github.com/databus23/helm-diff) plugin across all of
 the charts/releases defined in the manifest.
 
-To supply the diff functionality Helmfile needs the [helm-diff](https://github.com/databus23/helm-diff) plugin v2.9.0+1 or greater installed. For Helm 2.3+
-you should be able to simply execute `helm plugin install https://github.com/databus23/helm-diff`. For more details
-please look at their [documentation](https://github.com/databus23/helm-diff#helm-diff-plugin).
+To supply the diff functionality, Helmfile needs the [helm-diff](https://github.com/databus23/helm-diff) plugin installed. Run [`helmfile init`](#init) to install the recommended version, or see the [helm-diff documentation](https://github.com/databus23/helm-diff#helm-diff-plugin) for more details.
 
 #### Notable diff flags
 
 * `--skip-diff-on-install` — skip running `helm diff` entirely for releases that are not yet installed. The release is treated as changed and will be synced on `apply` without showing a diff.
 * `--skip-diff-validation-on-install` — for releases that are not yet installed, pass `--disable-validation` to `helm diff` so the diff is shown without K8s API server validation. Useful when a chart bundles CRDs and CRs together: the CRs would fail API validation before the CRDs are installed. This is the CLI-flag equivalent of the per-release `disableValidationOnInstall` field.
+* `--take-ownership` — pass `--take-ownership` to `helm diff upgrade`. As in [`sync`](#sync), it can also be enabled with `helmDefaults.takeOwnership` or the per-release `takeOwnership` field. Requires helm-diff v3.11.0 or later.
+* `--server-side true|false|auto` — pass `--server-side` to `helm diff upgrade`, using the same precedence as [`sync`](#sync). Helm 4 only; ignored on Helm 3. Requires helm-diff v3.15.10 or later.
 
 ### doctor
 
@@ -407,6 +417,8 @@ llm:
 
 The `helmfile apply` sub-command begins by executing `diff`. If `diff` finds that there is any changes, `sync` is executed. Adding `--interactive` instructs Helmfile to request your confirmation before `sync`.
 
+`apply` passes `--take-ownership` and `--server-side` to both the `diff` and `sync` steps, and `--hide-notes` to the `sync` step. See [sync](#sync) and [diff](#diff) for details and version requirements.
+
 An expected use-case of `apply` is to schedule it to run periodically, so that you can auto-fix skews between the desired and the current state of your apps running on Kubernetes clusters.
 
 ### destroy
@@ -422,9 +434,7 @@ If `--skip-charts` flag is not set, destroy would prepare all releases, by fetch
 
 The `secrets` parameter in a `helmfile.yaml` causes the [helm-secrets](https://github.com/jkroepke/helm-secrets) plugin to be executed to decrypt the file.
 
-To supply the secret functionality Helmfile needs the `helm secrets` plugin installed. For Helm 2.3+
-you should be able to simply execute `helm plugin install https://github.com/jkroepke/helm-secrets
-`.
+To supply the secret functionality, Helmfile needs the `helm secrets` plugin installed. Run [`helmfile init`](#init) to install the recommended version.
 
 ### test
 
@@ -581,16 +591,7 @@ The `helmfile status` sub-command retrieves the status of releases in the state 
 
 ### Additional CLI Flags
 
-The following global flags are also available but not shown in the main help output:
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--kubeconfig` | `""` | Use a particular kubeconfig file |
-| `--allow-failed-releases` | false | Continue preparing charts for other releases when chart preparation fails for a release; failed releases are skipped and all failures are reported at the end |
-| `--skip-refresh` | false | Skip running `helm repo update` (lighter than `--skip-deps` which also skips dependency build) |
-| `--enforce-plugin-verification` | false | Fail plugin installation if verification is not supported |
-| `--oci-plain-http` | false | Use plain HTTP for OCI registries (required for local/insecure registries in Helm 4) |
-| `--repo-retries` | `0` | Number of times to retry `helm repo add/update` and `helm registry login` on failure, with exponential backoff (1s, 2s, 4s, ..., capped at 30s). Set to 0 to disable retries. Overrides `HELMFILE_REPO_RETRIES` |
+Global flags are listed in the help output at the top of this page. The sections below document notable sub-command flags in more detail.
 
 #### fetch flags
 
