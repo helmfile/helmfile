@@ -2298,7 +2298,9 @@ func (a *App) detectKubeVersion(st *state.HelmState) string {
 		return ""
 	}
 
-	version, err := cluster.DetectServerVersion(a.Kubeconfig, a.OverrideKubeContext)
+	// Query the cluster the releases target: --kube-context, then the environment's
+	// kubeContext, then helmDefaults.kubeContext, instead of the kubeconfig's current context.
+	version, err := cluster.DetectServerVersion(a.Kubeconfig, st.DefaultKubeContext())
 	if err != nil {
 		// If detection fails, we silently continue - helm-diff will handle it
 		return ""
