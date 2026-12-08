@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
+	kdutil "github.com/werf/kubedog/pkg/dyntracker/util"
 	"github.com/werf/kubedog/pkg/informer"
-	kdutil "github.com/werf/kubedog/pkg/trackers/dyntracker/util"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
