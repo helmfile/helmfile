@@ -2,6 +2,8 @@ package state
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -529,6 +531,103 @@ releaseContext:
 
 	if !reflect.DeepEqual(expectedValues, actualValues) {
 		t.Errorf("unexpected values: expected=%v, actual=%v", expectedValues, actualValues)
+	}
+}
+
+// newGitRepoWithValuesFile creates a git repository with a committed values.yaml
+// on the main branch, and returns its path.
+func newGitRepoWithValuesFile(t *testing.T) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "values.yaml"), []byte("foo: bar\n"), 0o644))
+
+	for _, args := range [][]string{
+		{"init", "--quiet", "--initial-branch=main"},
+		{"add", "values.yaml"},
+		{"-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--quiet", "--message", "add values"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v: %s", args, out)
+	}
+
+	return dir
+}
+
+// Environment values are fetched with the missingFileHandlerConfig of the
+// environment, or the top-level one, as environment secrets and release values are.
+func TestReadFromYaml_EnvironmentValuesMissingGitBranch(t *testing.T) {
+	repo := newGitRepoWithValuesFile(t)
+
+	tests := []struct {
+		name       string
+		ref        string
+		topLevel   string
+		envConfig  string
+		wantValues map[string]any
+		wantErr    string
+	}{
+		{
+			name:       "existing branch",
+			ref:        "main",
+			wantValues: map[string]any{"foo": "bar"},
+		},
+		{
+			name:    "missing branch",
+			ref:     "missing",
+			wantErr: "pathspec 'missing' did not match any file(s) known to git",
+		},
+		{
+			name: "missing branch ignored by the environment",
+			ref:  "missing",
+			envConfig: `    missingFileHandlerConfig:
+      ignoreMissingGitBranch: true
+`,
+			wantValues: map[string]any{},
+		},
+		{
+			name: "missing branch ignored at the top level",
+			ref:  "missing",
+			topLevel: `missingFileHandlerConfig:
+  ignoreMissingGitBranch: true
+`,
+			wantValues: map[string]any{},
+		},
+		{
+			name: "missing branch not ignored by the environment",
+			ref:  "missing",
+			topLevel: `missingFileHandlerConfig:
+  ignoreMissingGitBranch: true
+`,
+			envConfig: `    missingFileHandlerConfig:
+      ignoreMissingGitBranch: false
+`,
+			wantErr: "pathspec 'missing' did not match any file(s) known to git",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(envvar.CacheHome, t.TempDir())
+
+			yamlContent := fmt.Appendf(nil, `%senvironments:
+  default:
+    missingFileHandler: Warn
+%s    values:
+    - git::file://%s@values.yaml?ref=%s
+`, tt.topLevel, tt.envConfig, repo, tt.ref)
+
+			state, err := createFromYaml(yamlContent, filepath.Join(t.TempDir(), "helmfile.yaml"), DefaultEnv, logger)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantValues, state.Env.Values)
+		})
 	}
 }
 
