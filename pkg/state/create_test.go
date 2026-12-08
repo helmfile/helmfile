@@ -17,6 +17,7 @@ import (
 
 	"github.com/helmfile/helmfile/pkg/environment"
 	"github.com/helmfile/helmfile/pkg/envvar"
+	"github.com/helmfile/helmfile/pkg/exectest"
 	"github.com/helmfile/helmfile/pkg/filesystem"
 	"github.com/helmfile/helmfile/pkg/remote"
 	"github.com/helmfile/helmfile/pkg/testhelper"
@@ -627,6 +628,89 @@ func TestReadFromYaml_EnvironmentValuesMissingGitBranch(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantValues, state.Env.Values)
+		})
+	}
+}
+
+// Release secrets, and the release values embedded by `helmfile build --embed-values`,
+// are fetched with the missingFileHandlerConfig of the release, or the top-level one,
+// as release values are.
+func TestReleaseSecretsAndEmbeddedValuesMissingGitBranch(t *testing.T) {
+	repo := newGitRepoWithValuesFile(t)
+
+	tests := []struct {
+		name          string
+		topLevel      string
+		releaseConfig string
+		wantErr       string
+	}{
+		{
+			name:    "missing branch",
+			wantErr: "pathspec 'missing' did not match any file(s) known to git",
+		},
+		{
+			name: "missing branch ignored by the release",
+			releaseConfig: `  missingFileHandlerConfig:
+    ignoreMissingGitBranch: true
+`,
+		},
+		{
+			name: "missing branch ignored at the top level",
+			topLevel: `missingFileHandlerConfig:
+  ignoreMissingGitBranch: true
+`,
+		},
+		{
+			name: "missing branch not ignored by the release",
+			topLevel: `missingFileHandlerConfig:
+  ignoreMissingGitBranch: true
+`,
+			releaseConfig: `  missingFileHandlerConfig:
+    ignoreMissingGitBranch: false
+`,
+			wantErr: "pathspec 'missing' did not match any file(s) known to git",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(envvar.CacheHome, t.TempDir())
+
+			yamlContent := fmt.Appendf(nil, `%sreleases:
+- name: myrelease
+  chart: mychart
+  missingFileHandler: Warn
+%s  values:
+  - git::file://%s@values.yaml?ref=missing
+  secrets:
+  - git::file://%s@values.yaml?ref=missing
+`, tt.topLevel, tt.releaseConfig, repo, repo)
+
+			state, err := createFromYaml(yamlContent, filepath.Join(t.TempDir(), "helmfile.yaml"), DefaultEnv, logger)
+			require.NoError(t, err)
+			release := &state.Releases[0]
+
+			t.Run("secrets", func(t *testing.T) {
+				files, err := state.generateSecretValuesFiles(&exectest.Helm{}, release, 0)
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+					return
+				}
+
+				require.NoError(t, err)
+				assert.Empty(t, files)
+			})
+
+			t.Run("embedded values", func(t *testing.T) {
+				values, err := state.LoadYAMLForEmbedding(release, release.Values, release.MissingFileHandler, release.ValuesPathPrefix)
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+					return
+				}
+
+				require.NoError(t, err)
+				assert.Empty(t, values)
+			})
 		})
 	}
 }
