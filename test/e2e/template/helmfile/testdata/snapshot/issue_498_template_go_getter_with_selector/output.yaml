@@ -1,4 +1,4 @@
-Adding repo istio https://istio-release.storage.googleapis.com/charts
+Adding repo istio https://blob.istio.io/istio-release/charts
 "istio" has been added to your repositories
 Templating release=acme-jx, chart=$GoGetterPath
 
