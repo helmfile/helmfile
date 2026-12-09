@@ -11,11 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/werf/kubedog/pkg/dyntracker"
+	"github.com/werf/kubedog/pkg/dyntracker/logstore"
+	"github.com/werf/kubedog/pkg/dyntracker/statestore"
+	kdutil "github.com/werf/kubedog/pkg/dyntracker/util"
 	"github.com/werf/kubedog/pkg/informer"
-	"github.com/werf/kubedog/pkg/trackers/dyntracker"
-	"github.com/werf/kubedog/pkg/trackers/dyntracker/logstore"
-	"github.com/werf/kubedog/pkg/trackers/dyntracker/statestore"
-	kdutil "github.com/werf/kubedog/pkg/trackers/dyntracker/util"
 	"go.uber.org/zap"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -514,6 +514,11 @@ func (t *Tracker) TrackResources(ctx context.Context, resources []*resource.Reso
 					// log streaming even when IgnoreLogs is false. Use a high value
 					// so all replicas in any realistic deployment stream their logs.
 					SaveLogsOnlyForNumberOfReplicas: math.MaxInt32,
+					// kubedog >= 1.0 matches built-in kinds by lowercase name only
+					// when this is set. Without it, Deployment, StatefulSet,
+					// DaemonSet, Job, Canary and Pod fall through to the generic
+					// condition-based tracker.
+					CaseInsensitiveGVKMatching: true,
 				},
 			)
 			if err != nil {
