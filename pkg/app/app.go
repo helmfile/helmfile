@@ -177,6 +177,17 @@ func (a *App) Diff(c DiffConfigProvider) error {
 
 	var affectedAny bool
 
+	summaryEnabled := false
+	if sc, ok := c.(DiffSummaryConfigProvider); ok {
+		summaryEnabled = sc.DiffSummary()
+	}
+
+	// ForEachState may visit states concurrently.
+	var (
+		summaryMu   sync.Mutex
+		summaryRows []diffSummaryRow
+	)
+
 	err := a.ForEachState(func(run *Run) (bool, []error) {
 		var criticalErrs []error
 
@@ -186,12 +197,15 @@ func (a *App) Diff(c DiffConfigProvider) error {
 
 		var errs []error
 
+		var rows []diffSummaryRow
+
 		includeCRDs := !c.SkipCRDs()
 
 		prepErr := run.WithPreparedCharts("diff", state.ChartPrepareOptions{
-			SkipRepos:                  c.SkipRefresh() || c.SkipDeps(),
-			SkipRefresh:                c.SkipRefresh(),
-			AllowFailedReleases:        c.AllowFailedReleases(),
+			SkipRepos:   c.SkipRefresh() || c.SkipDeps(),
+			SkipRefresh: c.SkipRefresh(),
+			// A summary reports a release whose chart fails to prepare and goes on with the others.
+			AllowFailedReleases:        c.AllowFailedReleases() || summaryEnabled,
 			SkipDeps:                   c.SkipDeps(),
 			SkipSchemaValidation:       c.SkipSchemaValidation(),
 			IncludeCRDs:                &includeCRDs,
@@ -201,12 +215,24 @@ func (a *App) Diff(c DiffConfigProvider) error {
 			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
 			PrefetchSharedRemoteCharts: true,
 		}, func() []error {
-			msg, matched, affected, errs = a.diff(run, c)
+			var summary *state.DiffSummary
+			if summaryEnabled {
+				summary = state.NewDiffSummary()
+			}
+			msg, matched, affected, rows, errs = a.diff(run, c, summary)
 			return errs
 		})
 
-		if msg != nil {
+		// The summary table replaces the list of affected releases.
+		if msg != nil && !summaryEnabled {
 			a.Logger.Info(*msg)
+		}
+
+		if summaryEnabled {
+			rows = append(rows, diffSummaryFailedPrepareRows(run.state, run.PrepareFailures)...)
+			summaryMu.Lock()
+			summaryRows = append(summaryRows, rows...)
+			summaryMu.Unlock()
 		}
 
 		if prepErr != nil {
@@ -232,6 +258,12 @@ func (a *App) Diff(c DiffConfigProvider) error {
 
 		return matched, criticalErrs
 	}, c.IncludeNeeds())
+
+	// Print the summary even when some releases failed: their errors follow it.
+	if summaryEnabled && len(summaryRows) > 0 {
+		sortDiffSummaryRows(summaryRows)
+		fmt.Println(formatDiffSummary(summaryRows))
+	}
 
 	if err != nil {
 		return err
@@ -2309,10 +2341,13 @@ func (a *App) detectKubeVersion(st *state.HelmState) string {
 	return version
 }
 
-func (a *App) diff(r *Run, c DiffConfigProvider) (*string, bool, bool, []error) {
+// diff diffs the selected releases of r. When summary is not nil, it also
+// returns one summary row per release.
+func (a *App) diff(r *Run, c DiffConfigProvider, summary *state.DiffSummary) (*string, bool, bool, []diffSummaryRow, []error) {
 	var (
 		infoMsg          *string
 		updated, deleted map[string]state.ReleaseSpec
+		rows             []diffSummaryRow
 	)
 
 	ok, errs := a.withNeeds(r, c, true, func(st *state.HelmState) []error {
@@ -2343,6 +2378,7 @@ func (a *App) diff(r *Run, c DiffConfigProvider) (*string, bool, bool, []error) 
 			TakeOwnership:               c.TakeOwnership(),
 			ServerSide:                  c.ServerSide(),
 			DetectedKubeVersion:         detectedKubeVersion,
+			Summary:                     summary,
 		}
 
 		filtered := &Run{
@@ -2353,10 +2389,14 @@ func (a *App) diff(r *Run, c DiffConfigProvider) (*string, bool, bool, []error) 
 		}
 		infoMsg, updated, deleted, errs = filtered.diff(true, c.DetailedExitcode(), c, opts)
 
+		if summary != nil {
+			rows = diffSummaryRows(st.Releases, summary)
+		}
+
 		return errs
 	})
 
-	return infoMsg, ok, len(deleted) > 0 || len(updated) > 0, errs
+	return infoMsg, ok, len(deleted) > 0 || len(updated) > 0, rows, errs
 }
 
 func (a *App) lint(r *Run, c LintConfigProvider) (bool, []error, []error) {

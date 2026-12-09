@@ -212,6 +212,14 @@ type DiffConfigProvider interface {
 	valuesControlMode
 }
 
+// DiffSummaryConfigProvider is implemented by the `helmfile diff` configuration.
+// It is kept out of DiffConfigProvider on purpose: apply and sync configs are
+// type-asserted to DiffConfigProvider for their interactive diff preview, and
+// a method they lack would silently disable that preview.
+type DiffSummaryConfigProvider interface {
+	DiffSummary() bool
+}
+
 // DoctorConfigProvider is the configuration surface required by App.Doctor.
 // It embeds DiffConfigProvider because doctor is a strict superset of diff:
 // the same helm-diff flags plus a handful of AI-specific knobs.

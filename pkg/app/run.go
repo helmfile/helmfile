@@ -21,7 +21,17 @@ type Run struct {
 
 	ReleaseToChart map[state.PrepareChartKey]string
 
+	// PrepareFailures lists the releases skipped by WithPreparedCharts because
+	// their chart preparation failed. It is only filled with AllowFailedReleases.
+	PrepareFailures []ReleasePrepareFailure
+
 	Ask func(string) bool
+}
+
+// ReleasePrepareFailure is a release whose chart could not be prepared.
+type ReleasePrepareFailure struct {
+	Release state.ReleaseSpec
+	Err     error
 }
 
 func NewRun(st *state.HelmState, helm helmexec.Interface, ctx *Context) (*Run, error) {
@@ -145,7 +155,8 @@ func (r *Run) WithPreparedCharts(helmfileCommand string, opts state.ChartPrepare
 			Namespace:   rel.Namespace,
 			KubeContext: rel.KubeContext,
 		}
-		if _, failed := failedReleases[key]; failed {
+		if err, failed := failedReleases[key]; failed {
+			r.PrepareFailures = append(r.PrepareFailures, ReleasePrepareFailure{Release: *rel, Err: err})
 			continue
 		}
 		if chart, ok := releaseToChart[key]; ok && chart != rel.Chart {
@@ -233,10 +244,16 @@ func (r *Run) diff(triggerCleanupEvent bool, detailedExitCode bool, c DiffConfig
 	{
 		changedReleases, planningErrs = st.DiffReleases(helm, c.Values(), c.Concurrency(), detailedExitCode, c.StripTrailingCR(), c.IncludeTests(), c.Suppress(), c.SuppressSecrets(), c.ShowSecrets(), c.NoHooks(), c.SuppressDiff(), triggerCleanupEvent, diffOpts)
 
-		var err error
-		deletingReleases, err = st.DetectReleasesToBeDeletedForSync(helm, st.Releases)
-		if err != nil {
-			planningErrs = append(planningErrs, err)
+		if diffOpts != nil && diffOpts.Summary != nil {
+			var errs []error
+			deletingReleases, errs = st.DetectReleasesToBeDeletedForDiffSummary(helm, st.Releases, diffOpts.Summary)
+			planningErrs = append(planningErrs, errs...)
+		} else {
+			var err error
+			deletingReleases, err = st.DetectReleasesToBeDeletedForSync(helm, st.Releases)
+			if err != nil {
+				planningErrs = append(planningErrs, err)
+			}
 		}
 	}
 

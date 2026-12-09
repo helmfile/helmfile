@@ -213,6 +213,34 @@ To supply the diff functionality, Helmfile needs the [helm-diff](https://github.
 * `--skip-diff-validation-on-install` — for releases that are not yet installed, pass `--disable-validation` to `helm diff` so the diff is shown without K8s API server validation. Useful when a chart bundles CRDs and CRs together: the CRs would fail API validation before the CRDs are installed. This is the CLI-flag equivalent of the per-release `disableValidationOnInstall` field.
 * `--take-ownership` — pass `--take-ownership` to `helm diff upgrade`. As in [`sync`](#sync), it can also be enabled with `helmDefaults.takeOwnership` or the per-release `takeOwnership` field. Requires helm-diff v3.11.0 or later.
 * `--server-side true|false|auto` — pass `--server-side` to `helm diff upgrade`, using the same precedence as [`sync`](#sync). Helm 4 only; ignored on Helm 3. Requires helm-diff v3.15.10 or later.
+* `--suppress-diff` — hide the helm-diff output of every release. Changes are still detected, so it combines with `--detailed-exitcode` and `--summary`.
+* `--summary` — after the diffs, print a table of the selected releases and the action [`apply`](#apply) would take on each one. See [Summary of the planned changes](#summary-of-the-planned-changes).
+
+#### Summary of the planned changes
+
+`helmfile diff --summary` answers "what would `helmfile apply` do?" with one line per selected release. Add `--suppress-diff` to print the table alone:
+
+```console
+$ helmfile diff --summary --suppress-diff
+NAME     NAMESPACE  CHART                   VERSION  INSTALLED  ACTION
+database data       bitnami/mysql           9.0.0               install
+logging  infra      fluent/fluent-bit       0.47.0   0.46.7     upgrade
+frontend web        ./charts/frontend       1.0.0    1.0.0      no change
+legacy   web        stable/legacy                    0.4.2      delete
+broken   web        ./charts/broken                  1.2.0      error
+```
+
+* `VERSION` is the chart version set in the release, empty when the release does not set one.
+* `INSTALLED` is the chart version of the release's latest revision in the cluster, empty when the release is not installed. It is also empty when `HELMFILE_USE_HELM_STATUS_TO_CHECK_RELEASE_EXISTENCE` is set, because `helm status` does not report the chart.
+* `KUBECONTEXT` is added after `NAMESPACE` when the releases target more than one kube context.
+* `ACTION` is what `apply` would do:
+  * `install` — the release is not installed and helm-diff found changes.
+  * `upgrade` — the release is installed and helm-diff found changes, or its latest revision is not `deployed` (for example `failed`), which `apply` upgrades again.
+  * `no change` — helm-diff found no change, or the release has `installed: false` and is not installed.
+  * `delete` — the release has `installed: false` and is installed.
+  * `error` — the chart could not be prepared, the values could not be rendered, or helm-diff failed.
+
+To build the table, Helmfile runs helm-diff with `--detailed-exitcode` and looks up each release in the cluster, as `apply` does. A release that fails does not stop the others: it is reported as `error`, the errors are printed after the table, and Helmfile exits with code 1. Charts that fail to download are handled as with `--allow-failed-releases`. Without errors, the exit code is 0, or 2 when `--detailed-exitcode` is set and a release would change.
 
 ### doctor
 

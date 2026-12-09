@@ -60,6 +60,10 @@ type DiffOptions struct {
 	TakeOwnership bool
 	// ServerSide controls the helm 4 --server-side flag. Must be "true", "false", or "auto".
 	ServerSide string
+	// SuppressDiff hides the helm-diff output of every release
+	SuppressDiff bool
+	// Summary prints a table of the action apply would take on each release
+	Summary bool
 }
 
 // NewDiffOptions creates a new Apply
@@ -192,7 +196,12 @@ func (t *DiffImpl) Suppress() []string {
 
 // SuppressDiff returns the suppress diff
 func (t *DiffImpl) SuppressDiff() bool {
-	return false
+	return t.DiffOptions.SuppressDiff
+}
+
+// DiffSummary returns true when a summary table of the releases must be printed
+func (t *DiffImpl) DiffSummary() bool {
+	return t.DiffOptions.Summary
 }
 
 // SuppressSecrets returns the suppress secrets
