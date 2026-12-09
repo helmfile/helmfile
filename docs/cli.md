@@ -232,7 +232,7 @@ broken   web        ./charts/broken                  1.2.0      error
 
 * `VERSION` is the chart version set in the release, empty when the release does not set one.
 * `INSTALLED` is the chart version of the release's latest revision in the cluster, empty when the release is not installed. It is also empty when `HELMFILE_USE_HELM_STATUS_TO_CHECK_RELEASE_EXISTENCE` is set, because `helm status` does not report the chart.
-* `KUBECONTEXT` is added after `NAMESPACE` when the releases target more than one kube context.
+* `KUBECONTEXT` is added after `NAMESPACE` when the releases do not all target the same kube context. It is the context the release is deployed to (`--kube-context`, the `kubeContext` of the release, of the environment or of `helmDefaults`), empty when the release follows the current context of the kubeconfig.
 * `ACTION` is what `apply` would do:
   * `install` — the release is not installed and helm-diff found changes.
   * `upgrade` — the release is installed and helm-diff found changes, or its latest revision is not `deployed` (for example `failed`), which `apply` upgrades again.

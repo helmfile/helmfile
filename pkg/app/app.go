@@ -2390,7 +2390,7 @@ func (a *App) diff(r *Run, c DiffConfigProvider, summary *state.DiffSummary) (*s
 		infoMsg, updated, deleted, errs = filtered.diff(true, c.DetailedExitcode(), c, opts)
 
 		if summary != nil {
-			rows = diffSummaryRows(st.Releases, summary)
+			rows = diffSummaryRows(st, st.Releases, summary)
 		}
 
 		return errs

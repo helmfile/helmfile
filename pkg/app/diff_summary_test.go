@@ -269,6 +269,8 @@ func TestInstalledChartVersion(t *testing.T) {
 		{name: "oci chart", chartRef: "oci://registry.example.com/charts/podinfo", installedChart: "podinfo-6.5.0", want: "6.5.0"},
 		{name: "local chart with trailing slash", chartRef: "./charts/app/", installedChart: "app-0.1.0", want: "0.1.0"},
 		{name: "chart named differently than its directory", chartRef: "./charts/x", installedChart: "my-app-2.3.4", want: "2.3.4"},
+		{name: "installed chart whose name extends the chart name", chartRef: "bitnami/redis", installedChart: "redis-ha-5.0.0", want: "5.0.0"},
+		{name: "installed chart whose name starts with v", chartRef: "kubevela/vela", installedChart: "vela-core-1.2.3", want: "1.2.3"},
 		{name: "no version found", chartRef: "./charts/x", installedChart: "weird", want: "weird"},
 	}
 	for _, tt := range tests {
@@ -293,6 +295,27 @@ func TestFormatDiffSummary(t *testing.T) {
 		}, "\n")
 		assert.Equal(t, want, formatDiffSummary(rows))
 	})
+
+	t.Run("no rows", func(t *testing.T) {
+		assert.Equal(t, "", formatDiffSummary(nil))
+		assert.Equal(t, "", formatDiffSummary([]diffSummaryRow{}))
+	})
+}
+
+func TestDiffSummaryRows(t *testing.T) {
+	st := &state.HelmState{HelmDefaults: state.HelmSpec{KubeContext: "shared"}}
+	releases := []state.ReleaseSpec{
+		{Name: "pinned", Namespace: "web", Chart: "charts/pinned", Version: "1.0.0", KubeContext: "pinned"},
+		{Name: "inherited", Namespace: "web", Chart: "charts/inherited"},
+	}
+
+	// Nothing was recorded for the releases, so their action is unknown.
+	rows := diffSummaryRows(st, releases, state.NewDiffSummary())
+
+	assert.Equal(t, []diffSummaryRow{
+		{Name: "pinned", Namespace: "web", KubeContext: "pinned", Chart: "charts/pinned", Version: "1.0.0", Action: DiffSummaryActionUnknown},
+		{Name: "inherited", Namespace: "web", KubeContext: "shared", Chart: "charts/inherited", Action: DiffSummaryActionUnknown},
+	}, rows)
 }
 
 func TestDiffSummaryFailedPrepareRows(t *testing.T) {

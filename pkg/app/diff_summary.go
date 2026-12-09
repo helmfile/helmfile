@@ -34,13 +34,13 @@ type diffSummaryRow struct {
 }
 
 // diffSummaryRows classifies the releases of a diffed state from what the diff recorded in summary.
-func diffSummaryRows(releases []state.ReleaseSpec, summary *state.DiffSummary) []diffSummaryRow {
+func diffSummaryRows(st *state.HelmState, releases []state.ReleaseSpec, summary *state.DiffSummary) []diffSummaryRow {
 	rows := make([]diffSummaryRow, 0, len(releases))
 	for i := range releases {
 		r := &releases[i]
 		e, recorded := summary.Entry(r)
 
-		row := newDiffSummaryRow(r)
+		row := newDiffSummaryRow(st, r)
 		row.InstalledVersion = installedChartVersion(r.Chart, e.InstalledChart)
 		row.Action = diffSummaryAction(r, e, recorded)
 		rows = append(rows, row)
@@ -55,18 +55,28 @@ func diffSummaryFailedPrepareRows(st *state.HelmState, failures []ReleasePrepare
 		r := f.Release
 		st.ApplyOverrides(&r)
 
-		row := newDiffSummaryRow(&r)
+		row := newDiffSummaryRow(st, &r)
 		row.Action = DiffSummaryActionError
 		rows = append(rows, row)
 	}
 	return rows
 }
 
-func newDiffSummaryRow(r *state.ReleaseSpec) diffSummaryRow {
+// newDiffSummaryRow describes a release with the namespace and kube context
+// it is deployed to. ApplyOverrides already merged --kube-context and
+// --namespace into r; the environment and helmDefaults kube contexts are
+// resolved by the state. The kube context is empty only when the release
+// follows the current context of the kubeconfig.
+func newDiffSummaryRow(st *state.HelmState, r *state.ReleaseSpec) diffSummaryRow {
+	kubeContext := r.KubeContext
+	if kubeContext == "" {
+		kubeContext = st.DefaultKubeContext()
+	}
+
 	return diffSummaryRow{
 		Name:        r.Name,
 		Namespace:   r.Namespace,
-		KubeContext: r.KubeContext,
+		KubeContext: kubeContext,
 		Chart:       r.Chart,
 		Version:     r.Version,
 	}
@@ -97,16 +107,16 @@ func diffSummaryAction(r *state.ReleaseSpec, e state.DiffSummaryEntry, recorded 
 
 // installedChartVersion extracts the version from the "<name>-<version>"
 // chart that helm reports for an installed release. It strips the chart name
-// taken from chartRef when it matches, and otherwise splits at the first "-"
-// followed by a digit, since the installed chart can be named differently
-// than its reference (local or chartified charts).
+// taken from chartRef when what follows looks like a version, and otherwise
+// splits at the first "-" followed by a digit, since the installed chart can
+// be named differently than its reference (local or chartified charts).
 func installedChartVersion(chartRef, installedChart string) string {
 	if installedChart == "" {
 		return ""
 	}
 
 	name := path.Base(strings.TrimSuffix(chartRef, "/"))
-	if v, ok := strings.CutPrefix(installedChart, name+"-"); ok && v != "" {
+	if v, ok := strings.CutPrefix(installedChart, name+"-"); ok && looksLikeChartVersion(v) {
 		return v
 	}
 
@@ -117,6 +127,19 @@ func installedChartVersion(chartRef, installedChart string) string {
 	}
 
 	return installedChart
+}
+
+// looksLikeChartVersion reports whether s starts like a chart version: with a
+// digit, or with "v" followed by a digit. It tells "19.0.1" in "redis-19.0.1"
+// from the rest of a longer chart name, "ha-5.0.0" in "redis-ha-5.0.0".
+func looksLikeChartVersion(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] >= '0' && s[0] <= '9' {
+		return true
+	}
+	return len(s) > 1 && s[0] == 'v' && s[1] >= '0' && s[1] <= '9'
 }
 
 // sortDiffSummaryRows orders rows by kube context, namespace and name, so
@@ -137,6 +160,10 @@ func sortDiffSummaryRows(rows []diffSummaryRow) {
 // formatDiffSummary renders rows as a table. The KUBECONTEXT column is shown
 // only when the releases target more than one kube context.
 func formatDiffSummary(rows []diffSummaryRow) string {
+	if len(rows) == 0 {
+		return ""
+	}
+
 	withKubeContext := false
 	for _, r := range rows {
 		if r.KubeContext != rows[0].KubeContext {
