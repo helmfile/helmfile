@@ -2018,8 +2018,10 @@ func (st *HelmState) processChartification(chartification *Chartify, release *Re
 	chartifyOpts.KubeVersion = st.getKubeVersion(release, opts.KubeVersion)
 	chartifyOpts.ApiVersions = st.getApiVersions(release)
 
+	// The --values files go after the release's own values files, as they do for helm,
+	// so that they override the release's values.
 	if opts.Values != nil {
-		chartifyOpts.ValuesFiles = append(opts.Values, chartifyOpts.ValuesFiles...)
+		chartifyOpts.ValuesFiles = append(chartifyOpts.ValuesFiles, opts.Values...)
 	}
 
 	// https://github.com/helmfile/helmfile/pull/867

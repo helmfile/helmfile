@@ -1,0 +1,8 @@
+chartifyTempDir: chartify_lint_set_and_values_temp
+helmfileArgs:
+- lint
+- --set
+- fromSet=cli
+# Relative to the directory of input.yaml.gotmpl
+- --values
+- ./cli-values.yaml
