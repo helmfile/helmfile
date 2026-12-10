@@ -628,11 +628,21 @@ func (g *HttpGetter) Get(wd, src, dst string) error {
 		}
 	}()
 
-	localFile, err := os.Create(targetFilePath)
+	localFile, err := os.CreateTemp(dst, "."+file+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmpFilePath := localFile.Name()
+	defer func() {
+		if err := os.Remove(tmpFilePath); err != nil && !os.IsNotExist(err) {
+			g.Logger.Errorf("Error removing temporary file\n%v", err)
+		}
+	}()
+	closed := false
 	defer func(localFile *os.File) {
+		if closed {
+			return
+		}
 		err := localFile.Close()
 		if err != nil {
 			g.Logger.Errorf("Error writing file \n%v", err)
@@ -640,8 +650,15 @@ func (g *HttpGetter) Get(wd, src, dst string) error {
 	}(localFile)
 
 	_, err = localFile.ReadFrom(resp.Body)
-
-	return err
+	if err != nil {
+		return err
+	}
+	if err := localFile.Close(); err != nil {
+		closed = true
+		return err
+	}
+	closed = true
+	return os.Rename(tmpFilePath, targetFilePath)
 }
 
 func (g *S3Getter) S3FileExists(path, regionHint string) (string, error) {
