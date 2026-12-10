@@ -1044,6 +1044,42 @@ dependencies:
 	}, c.Opts.AdhocChartDependencies)
 }
 
+func TestPrepareChartify_SetAndSetStringValues(t *testing.T) {
+	var release ReleaseSpec
+	require.NoError(t, yaml.Unmarshal([]byte(`name: foo
+chart: stable/foo
+forceNamespace: bar
+set:
+- name: image.tag
+  value: v1
+setString:
+- name: port
+  value: "8080"
+- name: hosts
+  values:
+  - a.example.com
+  - b.example.com
+`), &release))
+
+	st := &HelmState{
+		basePath:       t.TempDir(),
+		fs:             filesystem.DefaultFileSystem(),
+		logger:         logger,
+		valsRuntime:    valsRuntime,
+		RenderedValues: map[string]any{},
+	}
+
+	c, clean, err := st.PrepareChartify(testutil.NewVersionHelmExec("3.15.0"), &release, release.Chart, 0)
+	require.NoError(t, err)
+	t.Cleanup(clean)
+
+	require.Equal(t, []string{
+		"--set", "image.tag=v1",
+		"--set-string", "port=8080",
+		"--set-string", "hosts={a.example.com,b.example.com}",
+	}, c.Opts.SetFlags)
+}
+
 func TestPrepareChartify_DependencyDefaultVersion(t *testing.T) {
 	tests := []struct {
 		name    string
