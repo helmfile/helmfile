@@ -4963,7 +4963,10 @@ func (st *HelmState) flagsForLint(helm helmexec.Interface, release *ReleaseSpec,
 		return nil, files, err
 	}
 
-	return st.appendHelmXFlags(flags, release), files, nil
+	flags = st.appendHelmXFlags(flags, release)
+	flags = st.appendSkipSchemaValidationFlags(flags, release, false)
+
+	return flags, files, nil
 }
 
 func (st *HelmState) newReleaseTemplateData(release *ReleaseSpec) releaseTemplateData {

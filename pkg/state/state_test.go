@@ -2026,6 +2026,96 @@ func TestHelmState_flagsForTemplate(t *testing.T) {
 	}
 }
 
+func TestHelmState_flagsForLint(t *testing.T) {
+	enable := true
+	disable := false
+
+	tests := []struct {
+		name     string
+		defaults HelmSpec
+		release  *ReleaseSpec
+		want     []string
+	}{
+		{
+			name: "skip-schema-validation-from-release",
+			release: &ReleaseSpec{
+				Chart:                "test/chart",
+				Name:                 "test-charts",
+				Namespace:            "test-namespace",
+				SkipSchemaValidation: &enable,
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+				"--skip-schema-validation",
+			},
+		},
+		{
+			name: "skip-schema-validation-from-helmdefaults",
+			defaults: HelmSpec{
+				SkipSchemaValidation: &enable,
+			},
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+				"--skip-schema-validation",
+			},
+		},
+		{
+			name: "release-disables-skip-schema-validation-from-helmdefaults",
+			defaults: HelmSpec{
+				SkipSchemaValidation: &enable,
+			},
+			release: &ReleaseSpec{
+				Chart:                "test/chart",
+				Name:                 "test-charts",
+				Namespace:            "test-namespace",
+				SkipSchemaValidation: &disable,
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name: "no-skip-schema-validation",
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+			},
+		},
+	}
+	for i := range tests {
+		tt := tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				basePath:     "./",
+				Releases:     []ReleaseSpec{*tt.release},
+				HelmDefaults: tt.defaults,
+				Env:          environment.Environment{Name: "default"},
+				valsRuntime:  valsRuntime,
+			}
+			helm := &exectest.Helm{
+				Version: semver.MustParse("3.18.6"),
+			}
+
+			args, _, err := state.flagsForLint(helm, tt.release, 0)
+			if err != nil {
+				t.Fatalf("unexpected error flagsForLint: %v", err)
+			}
+			if !reflect.DeepEqual(args, tt.want) {
+				t.Errorf("flagsForLint returned = %v, want %v", args, tt.want)
+			}
+		})
+	}
+}
+
 func Test_isLocalChart(t *testing.T) {
 	type args struct {
 		chart string
