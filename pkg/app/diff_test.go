@@ -18,6 +18,7 @@ import (
 type diffConfig struct {
 	args                     string
 	diffArgs                 string
+	templateArgs             string
 	values                   []string
 	retainValuesFiles        bool
 	set                      []string
@@ -61,7 +62,7 @@ func (a diffConfig) DiffArgs() string {
 }
 
 func (a diffConfig) TemplateArgs() string {
-	return ""
+	return a.templateArgs
 }
 
 func (a diffConfig) Values() []string {
