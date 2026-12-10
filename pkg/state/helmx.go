@@ -1149,7 +1149,11 @@ func (st *HelmState) PrepareChartify(helm helmexec.Interface, release *ReleaseSp
 		if err != nil {
 			return nil, clean, fmt.Errorf("rendering set value entry for release %s: %v", release.Name, err)
 		}
-		c.Opts.SetFlags = setFlags
+		setStringFlags, err := st.setStringFlags(release.SetStringValues, false)
+		if err != nil {
+			return nil, clean, fmt.Errorf("rendering set string value entry for release %s: %v", release.Name, err)
+		}
+		c.Opts.SetFlags = append(setFlags, setStringFlags...)
 		c.Opts.TemplateData = st.newReleaseTemplateData(release)
 		c.Opts.TemplateFuncs = st.newReleaseTemplateFuncMap(dir)
 
