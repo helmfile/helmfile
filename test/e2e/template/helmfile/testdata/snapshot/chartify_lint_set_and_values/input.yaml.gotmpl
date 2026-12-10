@@ -1,0 +1,16 @@
+releases:
+- name: raw
+  chart: ../../charts/raw-0.1.0
+  # forceNamespace makes chartify render the chart before `helm lint` runs on it.
+  forceNamespace: ns
+  values:
+  - fromValues: release
+    templates:
+    - |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: {{`{{ .Release.Name }}`}}
+      data:
+        fromSet: {{`{{ required "fromSet is not set by --set" .Values.fromSet }}`}}
+        fromValues: {{`{{ if ne .Values.fromValues "cli" }}{{ fail (printf "fromValues is %q, not the value from --values" .Values.fromValues) }}{{ end }}{{ .Values.fromValues }}`}}

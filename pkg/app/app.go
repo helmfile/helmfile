@@ -198,6 +198,8 @@ func (a *App) Diff(c DiffConfigProvider) error {
 			Validate:                   c.Validate(),
 			Concurrency:                c.Concurrency(),
 			IncludeTransitiveNeeds:     c.IncludeNeeds(),
+			Set:                        c.Set(),
+			Values:                     c.Values(),
 			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
 			PrefetchSharedRemoteCharts: true,
 		}, func() []error {
@@ -357,6 +359,8 @@ func (a *App) Lint(c LintConfigProvider) error {
 			SkipCleanup:            c.SkipCleanup(),
 			Concurrency:            c.Concurrency(),
 			IncludeTransitiveNeeds: c.IncludeNeeds(),
+			Set:                    c.Set(),
+			Values:                 c.Values(),
 			HelmOCIPlainHTTP:       a.HelmOCIPlainHTTP,
 		}, func() []error {
 			ok, lintErrs, errs = a.lint(run, c)
@@ -401,6 +405,8 @@ func (a *App) Unittest(c UnittestConfigProvider) error {
 			SkipCleanup:            c.SkipCleanup(),
 			Concurrency:            c.Concurrency(),
 			IncludeTransitiveNeeds: c.IncludeTransitiveNeeds(),
+			Set:                    c.Set(),
+			Values:                 c.Values(),
 			HelmOCIPlainHTTP:       a.HelmOCIPlainHTTP,
 		}, func() []error {
 			ok, unittestErrs, errs = a.unittest(run, c)
@@ -543,6 +549,8 @@ func (a *App) Sync(c SyncConfigProvider) error {
 			IncludeTransitiveNeeds:     c.IncludeNeeds(),
 			Validate:                   c.Validate(),
 			Concurrency:                c.Concurrency(),
+			Set:                        c.Set(),
+			Values:                     c.Values(),
 			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
 			TemplateArgs:               c.TemplateArgs(),
 			PrefetchSharedRemoteCharts: true,
@@ -605,6 +613,8 @@ func (a *App) Apply(c ApplyConfigProvider) error {
 			Concurrency:                c.Concurrency(),
 			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
 			IncludeTransitiveNeeds:     c.IncludeNeeds(),
+			Set:                        c.Set(),
+			Values:                     c.Values(),
 			TemplateArgs:               c.TemplateArgs(),
 			PrefetchSharedRemoteCharts: true,
 		}, func() []error {
