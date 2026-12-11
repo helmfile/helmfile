@@ -16,10 +16,11 @@ function diff_summary_run() {
 }
 
 # diff_summary_assert_row checks the row of a release: its namespace, its
-# installed chart version (empty when not installed) and its action.
+# installed chart version (empty when not installed) and its action. The
+# columns are separated by a tab and padded with spaces.
 function diff_summary_assert_row() {
-    local name=$1 installed=$2 action=$3
-    local re="^${name} +${test_ns} +[^ ]+ +${installed:+${installed} +}${action}\$"
+    local name=$1 installed=$2 action=$3 sep='[[:space:]]+'
+    local re="^${name}${sep}${test_ns}${sep}[^[:space:]]+${sep}${installed:+${installed}${sep}}${action}\$"
     grep -qE "${re}" ${diff_summary_out} || {
         cat ${diff_summary_err}
         fail "expected the row of ${name} to match \"${re}\""
@@ -34,7 +35,7 @@ ${helmfile} -f ${diff_summary_input_dir}/initial.yaml apply || fail "\"helmfile 
 info "Summarizing the changes, without the release that fails"
 diff_summary_run --detailed-exitcode --selector name!=diff-summary-broken
 [ "${diff_summary_code}" = "2" ] || fail "\"helmfile diff --summary --detailed-exitcode\" should exit 2 when releases change, got ${diff_summary_code}"
-head -n 1 ${diff_summary_out} | grep -qE '^NAME +NAMESPACE +CHART +VERSION +INSTALLED +ACTION$' || fail "the summary should start with its header"
+head -n 1 ${diff_summary_out} | grep -qE '^NAME[[:space:]]+NAMESPACE[[:space:]]+CHART[[:space:]]+VERSION[[:space:]]+INSTALLED[[:space:]]+ACTION$' || fail "the summary should start with its header"
 diff_summary_assert_row diff-summary-deleted 0.1.0 delete
 diff_summary_assert_row diff-summary-new "" install
 diff_summary_assert_row diff-summary-unchanged 0.1.0 "no change"
