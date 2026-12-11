@@ -201,6 +201,7 @@ func (a *App) Diff(c DiffConfigProvider) error {
 			Set:                        c.Set(),
 			Values:                     c.Values(),
 			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
+			TemplateArgs:               c.TemplateArgs(),
 			PrefetchSharedRemoteCharts: true,
 		}, func() []error {
 			msg, matched, affected, errs = a.diff(run, c)
