@@ -723,19 +723,22 @@ func (a *App) Test(c TestConfigProvider) error {
 }
 
 func (a *App) PrintDAGState(c DAGConfigProvider) error {
-	var err error
 	return a.ForEachState(func(run *Run) (ok bool, errs []error) {
-		err = run.WithPreparedCharts("show-dag", state.ChartPrepareOptions{
+		err := run.WithPreparedCharts("show-dag", state.ChartPrepareOptions{
 			SkipRepos:   true,
 			SkipDeps:    true,
 			Concurrency: 2,
 		}, func() []error {
-			err = a.dag(run)
-			if err != nil {
+			if err := a.dag(run); err != nil {
 				errs = append(errs, err)
 			}
 			return errs
 		})
+
+		if err != nil {
+			errs = append(errs, err)
+		}
+
 		return ok, errs
 	}, false, SetFilter(true))
 }
