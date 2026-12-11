@@ -51,6 +51,11 @@ type diffConfig struct {
 	takeOwnership            bool
 	serverSide               string
 	enforceNeedsAreInstalled bool
+	summary                  bool
+}
+
+func (a diffConfig) DiffSummary() bool {
+	return a.summary
 }
 
 func (a diffConfig) Args() string {

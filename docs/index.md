@@ -148,6 +148,9 @@ helmfile init
 # See what would be deployed (dry-run)
 helmfile diff
 
+# Or only list, per release, whether it would be installed, upgraded, deleted or left unchanged
+helmfile diff --summary --suppress-diff
+
 # Deploy to your cluster
 helmfile apply
 ```

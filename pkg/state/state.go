@@ -1034,6 +1034,15 @@ func (st *HelmState) prepareSyncReleases(helm helmexec.Interface, additionalValu
 // it conservatively reports deployed=true to preserve its historical
 // skip-on-no-change behavior.
 func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helmexec.Interface, release ReleaseSpec) (bool, bool, error) {
+	installed, deployed, _, err := st.releaseInstallState(context, helm, release)
+	return installed, deployed, err
+}
+
+// releaseInstallState reports whether the release exists, whether it is in the
+// "deployed" status, and the chart of its latest revision ("<name>-<version>").
+// The chart is empty when the release is not found or when existence is
+// checked with `helm status`.
+func (st *HelmState) releaseInstallState(context helmexec.HelmContext, helm helmexec.Interface, release ReleaseSpec) (bool, bool, string, error) {
 	if os.Getenv(envvar.UseHelmStatusToCheckReleaseExistence) != "" {
 		st.logger.Debugf("Checking release existence using `helm status` for release %s", release.Name)
 
@@ -1043,19 +1052,47 @@ func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helme
 		}
 		err := helm.ReleaseStatus(context, release.Name, flags...)
 		if err != nil && strings.Contains(err.Error(), "Error: release: not found") {
-			return false, false, nil
+			return false, false, "", nil
 		}
-		return true, true, err
+		return true, true, "", err
 	}
 
 	out, err := st.listReleases(context, helm, &release)
 	if err != nil {
-		return false, false, err
+		return false, false, "", err
 	}
 	if out.Status == "" {
-		return false, false, nil
+		return false, false, "", nil
 	}
-	return true, out.Status == "deployed", nil
+	return true, out.Status == "deployed", out.Chart, nil
+}
+
+// DetectReleasesToBeDeletedForDiffSummary is like DetectReleasesToBeDeletedForSync,
+// but it checks every release even when one check fails, returns one
+// ReleaseError per failed check, and records what it finds in summary.
+func (st *HelmState) DetectReleasesToBeDeletedForDiffSummary(helm helmexec.Interface, releases []ReleaseSpec, summary *DiffSummary) ([]ReleaseSpec, []error) {
+	deleted := []ReleaseSpec{}
+	var errs []error
+	for i := range releases {
+		release := releases[i]
+		if release.Desired() {
+			continue
+		}
+
+		installed, _, chart, err := st.releaseInstallState(st.createHelmContext(&release, 0), helm, release)
+		if err != nil {
+			relErr := newReleaseFailedError(&release, err)
+			summary.recordError(&release, relErr)
+			errs = append(errs, relErr)
+			continue
+		}
+		summary.recordInstallState(&release, installed, chart)
+		if installed {
+			summary.recordToBeDeleted(&release)
+			deleted = append(deleted, release)
+		}
+	}
+	return deleted, errs
 }
 
 func (st *HelmState) DetectReleasesToBeDeletedForSync(helm helmexec.Interface, releases []ReleaseSpec) ([]ReleaseSpec, error) {
@@ -3226,10 +3263,11 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 		// A release that exists but is not in the "deployed" state (failed,
 		// pending, ...) is reported as not-deployed so that the diff/apply
 		// pipeline below triggers the upgrade instead of skipping it.
-		_, v, err := st.isReleaseInstalled(st.createHelmContext(r, 0), helm, *r)
+		installed, v, chart, err := st.releaseInstallState(st.createHelmContext(r, 0), helm, *r)
 		if err != nil {
 			return false, err
 		}
+		opt.Summary.recordInstallState(r, installed, chart)
 
 		mu.Lock()
 		deployedReleases[id] = v
@@ -3349,6 +3387,7 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 					for i, e := range errs {
 						rsErrs[i] = newReleaseFailedError(release, e)
 					}
+					opt.Summary.recordError(release, rsErrs[0])
 					results <- diffPrepareResult{errors: rsErrs, files: files, suppressDiff: suppressDiff}
 				} else {
 					results <- diffPrepareResult{release: release, flags: flags, errors: []*ReleaseError{}, files: files, suppressDiff: suppressDiff, deployed: deployed}
@@ -3436,6 +3475,10 @@ type DiffOpts struct {
 	// `helmfile diff` unless --show-secrets is set.
 	// See https://github.com/helmfile/helmfile/issues/2738
 	ExcludeSecrets bool
+	// Summary, when set, receives what the diff found for each release, and
+	// makes the diff go on past releases that fail to prepare. It forces
+	// helm-diff's --detailed-exitcode, which tells changed releases apart.
+	Summary *DiffSummary
 }
 
 func (o *DiffOpts) Apply(opts *DiffOpts) {
@@ -3458,6 +3501,12 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 		o.Apply(opts)
 	}
 
+	// A summary must tell changed releases from unchanged ones, which helm-diff
+	// only reports through its exit code under --detailed-exitcode.
+	if opts.Summary != nil {
+		detailedExitCode = true
+	}
+
 	preps, prepErrs := st.prepareDiffReleases(helm, additionalValues, workerLimit, detailedExitCode, stripTrailingCR, includeTests, suppress, suppressSecrets, showSecrets, noHooks, opts)
 
 	if !opts.SkipCleanup {
@@ -3468,7 +3517,8 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 		}()
 	}
 
-	if len(prepErrs) > 0 {
+	// A summary reports the failed releases and still diffs the others.
+	if len(prepErrs) > 0 && opts.Summary == nil {
 		return []ReleaseSpec{}, prepErrs
 	}
 
@@ -3477,7 +3527,7 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 
 	rs := []ReleaseSpec{}
 	outputs := map[string]*bytes.Buffer{}
-	errs := []error{}
+	errs := append([]error{}, prepErrs...)
 
 	// The exit code returned by helm-diff when it detected any changes
 	HelmDiffExitCodeChanged := 2
@@ -3558,6 +3608,14 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 		func() {
 			for range preps {
 				res := <-results
+				switch {
+				case res.err == nil:
+					opts.Summary.recordDiff(res.release, false)
+				case res.err.Code == HelmDiffExitCodeChanged:
+					opts.Summary.recordDiff(res.release, true)
+				default:
+					opts.Summary.recordError(res.release, res.err)
+				}
 				if res.err != nil {
 					errs = append(errs, res.err)
 					if res.err.Code == HelmDiffExitCodeChanged {
