@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- An HTTP remote file whose download fails partway is no longer left in the cache; the next run used to take the truncated file as complete
 - Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the top-level `values`; the `helmfiles` path) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
 
 ### Dependencies
