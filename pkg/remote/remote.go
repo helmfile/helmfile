@@ -734,6 +734,9 @@ func (g *S3Getter) S3FileExists(path, regionHint string) (string, error) {
 
 func HttpFileExists(path string) error {
 	head, err := http.Head(path)
+	if err != nil {
+		return err
+	}
 	statusOK := head.StatusCode >= 200 && head.StatusCode < 300
 	if !statusOK {
 		return fmt.Errorf("%s is not exists: head request get http code %d", path, head.StatusCode)

@@ -109,3 +109,13 @@ func TestFailedConcurrentHTTPDownloadKeepsSuccessfulCacheFile(t *testing.T) {
 		t.Fatalf("cache contains %q; want complete body content", got)
 	}
 }
+
+func TestHttpFileExistsReturnsErrorForUnreachableURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	url := server.URL
+	server.Close()
+
+	if err := HttpFileExists(url); err == nil {
+		t.Fatal("HttpFileExists returned no error for an unreachable URL")
+	}
+}
