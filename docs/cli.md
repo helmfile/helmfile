@@ -69,8 +69,7 @@ Flags:
                                                        The "dir" key matches by directory prefix of the defining helmfile and skips non-matching sub-helmfiles; see https://helmfile.readthedocs.io/en/latest/#the-dir-selector
       --sequential-helmfiles[=true|false]              Process helmfile.d files sequentially in alphabetical order instead of in parallel.
                                                        Useful when file order matters for dependencies (e.g., databases before applications).
-                                                       When processing multiple files, paths are resolved without changing the process working directory,
-                                                       so relative environment variables like KUBECONFIG work correctly.
+                                                       When processing multiple files, paths are resolved without changing the process working directory.
       --skip-deps[=true|false]                         skip running "helm repo update" and "helm dependency build"
       --skip-refresh[=true|false]                      skip running "helm repo update"
       --state-values-file stringArray                  specify state values in a YAML file. Used to override .Values within the helmfile template (not values template).
