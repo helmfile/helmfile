@@ -34,10 +34,11 @@ import (
 )
 
 type cacheKey struct {
-	kubeContext string
-	kubeconfig  string
-	qps         float32
-	burst       int
+	kubeContext   string
+	kubeconfig    string
+	kubeconfigEnv string
+	qps           float32
+	burst         int
 }
 
 type clientCacheEntry struct {
@@ -98,11 +99,6 @@ func NewTracker(config *TrackerConfig) (*Tracker, error) {
 		logger = zap.NewNop().Sugar()
 	}
 
-	kubeconfig := config.Kubeconfig
-	if kubeconfig == "" {
-		kubeconfig = os.Getenv("KUBECONFIG")
-	}
-
 	options := config.TrackOptions
 	if options == nil {
 		options = NewTrackOptions()
@@ -125,7 +121,7 @@ func NewTracker(config *TrackerConfig) (*Tracker, error) {
 		return nil, fmt.Errorf("invalid kubedog burst %v: must be >= 1", burst)
 	}
 
-	cacheEntry, err := getOrCreateClients(config.KubeContext, kubeconfig, qps, burst)
+	cacheEntry, err := getOrCreateClients(config.KubeContext, config.Kubeconfig, qps, burst)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize kubernetes clients: %w", err)
 	}
@@ -161,11 +157,17 @@ func (t *Tracker) MarkUpstreamCompleted() {
 }
 
 func getOrCreateClients(kubeContext, kubeconfig string, qps float32, burst int) (clientCacheEntry, error) {
+	kubeconfigEnv := ""
+	if kubeconfig == "" {
+		kubeconfigEnv = os.Getenv("KUBECONFIG")
+	}
+
 	key := cacheKey{
-		kubeContext: kubeContext,
-		kubeconfig:  kubeconfig,
-		qps:         qps,
-		burst:       burst,
+		kubeContext:   kubeContext,
+		kubeconfig:    kubeconfig,
+		kubeconfigEnv: kubeconfigEnv,
+		qps:           qps,
+		burst:         burst,
 	}
 
 	kubeInitMu.Lock()

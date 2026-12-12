@@ -7,7 +7,7 @@ A few rules to clear up this ambiguity:
 - Absolute paths are always resolved as absolute paths
 - Relative paths referenced *in* the helmfile manifest itself are relative to that manifest. This includes a base listed under `bases:`, with the exceptions described in [Relative paths in a base](writing-helmfile.md#relative-paths-in-a-base)
 - Relative paths referenced on the command line are relative to the current working directory the user is in
-- Relative kubeconfig paths, given with `--kubeconfig` or in the `KUBECONFIG` environment variable, are relative to the current working directory the user is in, also when `-f` points into another directory
+- Relative kubeconfig paths, given with `--kubeconfig` or in the `KUBECONFIG` environment variable, are relative to the current working directory the user is in, even when `-f` points into another directory
 - Relative paths referenced from within the helmfile loaded from the standard input using `helmfile -f -` are relative to the current working directory
 
 

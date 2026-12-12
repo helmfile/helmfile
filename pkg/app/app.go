@@ -93,7 +93,12 @@ func New(conf ConfigProvider) *App {
 	ctx := telemetry.CommandContext()
 	ctx, Cancel = goContext.WithCancel(ctx)
 
-	if err := absKubeconfigEnv(); err != nil {
+	if err := absKubeconfigEnv(); err != nil && conf.Logger() != nil {
+		conf.Logger().Warnf("%v", err)
+	}
+
+	kubeconfig, err := absKubeconfig(conf.Kubeconfig())
+	if err != nil && conf.Logger() != nil {
 		conf.Logger().Warnf("%v", err)
 	}
 
@@ -109,7 +114,7 @@ func New(conf ConfigProvider) *App {
 		RepoRetry:                  conf.RepoRetry(),
 		SequentialHelmfiles:        conf.SequentialHelmfiles(),
 		Logger:                     conf.Logger(),
-		Kubeconfig:                 absKubeconfig(conf.Kubeconfig()),
+		Kubeconfig:                 kubeconfig,
 		Env:                        conf.Env(),
 		Namespace:                  conf.Namespace(),
 		Chart:                      conf.Chart(),

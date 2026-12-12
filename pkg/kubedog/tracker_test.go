@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -648,4 +649,81 @@ func TestVerifyAllConverged_NotFoundForNonSkippedReturnsFalse(t *testing.T) {
 
 	assert.False(t, tr.VerifyAllConverged(context.Background(), resources),
 		"missing resource that wasn't deliberately skipped must keep the safety valve suppressed")
+}
+
+func TestNewTracker_MultiEntryKubeconfigEnv(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "cluster.yaml")
+	second := filepath.Join(dir, "context.yaml")
+
+	// Split cluster/user and context across two files so loading only succeeds
+	// when clientcmd merges the full KUBECONFIG list rather than treating it as
+	// a single ExplicitPath.
+	require.NoError(t, os.WriteFile(first, []byte(`
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    server: https://multi-entry-server:6443
+  name: multi-cluster
+users:
+- name: multi-user
+  user:
+    token: multi-token
+`), 0o600))
+	require.NoError(t, os.WriteFile(second, []byte(`
+apiVersion: v1
+kind: Config
+contexts:
+- context:
+    cluster: multi-cluster
+    user: multi-user
+  name: multi-context
+current-context: multi-context
+`), 0o600))
+
+	sep := string(os.PathListSeparator)
+	t.Setenv("KUBECONFIG", strings.Join([]string{first, "", second}, sep))
+
+	tr, err := NewTracker(&TrackerConfig{
+		Namespace:    "test-ns",
+		TrackOptions: NewTrackOptions(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, tr)
+}
+
+func TestNewTracker_ExplicitKubeconfigOverridesEnv(t *testing.T) {
+	dir := t.TempDir()
+	explicit := filepath.Join(dir, "explicit.yaml")
+	require.NoError(t, os.WriteFile(explicit, []byte(`
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    server: https://explicit-server:6443
+  name: explicit-cluster
+contexts:
+- context:
+    cluster: explicit-cluster
+    user: explicit-user
+  name: explicit-context
+current-context: explicit-context
+users:
+- name: explicit-user
+  user:
+    token: explicit-token
+`), 0o600))
+
+	// Point KUBECONFIG at an invalid file to verify explicit --kubeconfig wins.
+	t.Setenv("KUBECONFIG", filepath.Join(dir, "does-not-exist.yaml"))
+
+	tr, err := NewTracker(&TrackerConfig{
+		Namespace:    "test-ns",
+		KubeContext:  "explicit-context",
+		Kubeconfig:   explicit,
+		TrackOptions: NewTrackOptions(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, tr)
 }

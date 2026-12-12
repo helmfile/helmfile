@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/helmfile/helmfile/pkg/config"
 )
@@ -63,6 +64,16 @@ func TestNewResolvesRelativeKubeconfigAgainstInvocationDir(t *testing.T) {
 			},
 		},
 		{
+			name:          "absolute-only KUBECONFIG stays unchanged",
+			kubeconfigEnv: new(strings.Join([]string{absPath, absPath}, sep)),
+			wantEnv:       func(string) *string { return new(strings.Join([]string{absPath, absPath}, sep)) },
+		},
+		{
+			name:          "separator-only KUBECONFIG stays unchanged",
+			kubeconfigEnv: new(sep),
+			wantEnv:       func(string) *string { return new(sep) },
+		},
+		{
 			name:          "empty KUBECONFIG stays empty",
 			kubeconfigEnv: new(""),
 			wantEnv:       func(string) *string { return new("") },
@@ -102,6 +113,72 @@ func TestNewResolvesRelativeKubeconfigAgainstInvocationDir(t *testing.T) {
 				assert.True(t, set)
 				assert.Equal(t, *want, gotEnv)
 			}
+		})
+	}
+}
+
+func TestNewKubeconfigPathsSurviveWithinChdir(t *testing.T) {
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Chdir(cwd)
+
+	projectDir := filepath.Join(cwd, "project")
+	require.NoError(t, os.Mkdir(projectDir, 0o755))
+	wantFile := filepath.Join(projectDir, "kubeconfig.yaml")
+	require.NoError(t, os.WriteFile(wantFile, []byte("apiVersion: v1\nkind: Config\n"), 0o600))
+
+	relPath := filepath.Join("project", "kubeconfig.yaml")
+	t.Setenv("KUBECONFIG", relPath)
+
+	globalOpts := &config.GlobalOptions{Kubeconfig: relPath}
+	globalOpts.SetLogger(zap.NewNop().Sugar())
+	a := New(config.NewPrintEnvImpl(config.NewGlobalImpl(globalOpts), &config.PrintEnvOptions{}))
+
+	err = a.within(projectDir, func() error {
+		curDir, wdErr := os.Getwd()
+		require.NoError(t, wdErr)
+		assert.Equal(t, projectDir, curDir)
+
+		assert.Equal(t, wantFile, a.Kubeconfig)
+		_, statFlagErr := os.Stat(a.Kubeconfig)
+		assert.NoError(t, statFlagErr)
+
+		gotEnv := os.Getenv("KUBECONFIG")
+		assert.Equal(t, wantFile, gotEnv)
+		_, statEnvErr := os.Stat(gotEnv)
+		assert.NoError(t, statEnvErr)
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func TestJoinPathList(t *testing.T) {
+	tests := []struct {
+		name       string
+		paths      []string
+		sep        rune
+		quoteOnSep bool
+		want       string
+	}{
+		{
+			name:       "unix join does not quote",
+			paths:      []string{"/a:b/config", "", "/c/config"},
+			sep:        ':',
+			quoteOnSep: false,
+			want:       "/a:b/config::/c/config",
+		},
+		{
+			name:       "windows join quotes entries containing separator",
+			paths:      []string{`C:\dir;1\config`, "", `C:\plain\config`},
+			sep:        ';',
+			quoteOnSep: true,
+			want:       `"C:\dir;1\config";;C:\plain\config`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, joinPathList(tt.paths, tt.sep, tt.quoteOnSep))
 		})
 	}
 }
