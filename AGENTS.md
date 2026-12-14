@@ -4,11 +4,11 @@
 
 ### Essential Setup
 ```bash
-# Check Go version (requires 1.27.1+)
+# Check Go version (must match the go directive in go.mod)
 go version
 
 # Check Helm dependency (required at runtime)
-helm version  # Must show version 3.x
+helm version  # Must show version 3.x or 4.x
 
 # Install gci tool for import formatting
 go install github.com/daixiang0/gci@latest
@@ -91,7 +91,7 @@ import (
 
 ### Types
 - Exported types use PascalCase: `type App struct`
-- Private types use PascalCase: `type helmKey struct`
+- Private types use camelCase: `type helmKey struct`
 - Interface names should describe behavior: `type Interface interface`
 - Use `any` instead of `interface{}`
 
