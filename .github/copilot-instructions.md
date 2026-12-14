@@ -10,16 +10,16 @@ Helmfile is a declarative tool. In Helmfile, all elements of the desired state f
 - **Language:** Go (the version in `go.mod`)
 - **Type:** CLI tool / Kubernetes deployment management
 - **Size:** Large codebase (~229MB binary, 200+ dependencies)
-- **Runtime:** Requires Helm 3 or 4 as external dependency
+- **Runtime:** Requires Helm 3.x or 4.x as external dependency
 - **Target Platform:** Linux/macOS/Windows, Kubernetes clusters
 
 ## Build and Validation Commands
 
 ### Essential Setup
-Helmfile requires Helm 3 or 4 and Kustomize 5.x as runtime dependencies:
+Helmfile requires Helm 3.x or 4.x and Kustomize 5.x as runtime dependencies:
 ```bash
 # Check for Helm dependency (REQUIRED)
-helm version  # Must show version 3.x
+helm version  # Must show version 3.x or 4.x
 
 # Initialize Helm plugins after helmfile installation
 ./helmfile init  # Installs required helm-diff plugin
@@ -67,8 +67,8 @@ bash test/e2e/helmfile-init/init_linux.sh
 ### Linting Configuration
 Uses golangci-lint with configuration in `.golangci.yaml`. Install the version that `.github/workflows/ci.yaml` passes to `golangci-lint-action`:
 ```bash
-# For local development
-curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin <version>
+# For local development; replace v2.x.y with that version
+curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin v2.x.y
 golangci-lint run
 ```
 
@@ -79,7 +79,7 @@ golangci-lint run
 ### Dependencies for Development
 ```bash
 # Required for building/testing
-go version            # Must match the go directive in go.mod
+go version            # At least the go directive in go.mod
 helm version         # 3.x or 4.x
 kubectl version      # For K8s integration
 
@@ -154,7 +154,7 @@ kubectl cluster-info
 3. **Integration Job:** Tests with multiple Helm/Kustomize versions (~15-20 minutes each)
 4. **E2E Job:** User workflow validation (~5 minutes)
 
-**Matrix Testing:** CI tests against multiple Helm versions (3.17.x, 3.18.x) and Kustomize versions (5.2.x, 5.4.x).
+**Matrix Testing:** CI tests the Helm and Kustomize versions listed in the `helm-version` and `kustomize-version` matrix of `.github/workflows/ci.yaml`.
 
 ### Pre-commit Validation Steps
 Always run these locally before pushing:

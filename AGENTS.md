@@ -4,7 +4,7 @@
 
 ### Essential Setup
 ```bash
-# Check Go version (must match the go directive in go.mod)
+# Check Go version (at least the go directive in go.mod)
 go version
 
 # Check Helm dependency (required at runtime)
