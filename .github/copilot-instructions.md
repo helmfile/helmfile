@@ -85,7 +85,7 @@ kubectl version      # For K8s integration
 
 # Required for integration tests
 minikube start       # Or other K8s cluster
-kustomize version    # v5.2.1+ for some tests
+kustomize version    # 5.x; CI uses the kustomize-version matrix in ci.yaml
 ```
 
 ### Integration Test Environment
