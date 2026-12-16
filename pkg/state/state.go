@@ -4951,12 +4951,6 @@ func (st *HelmState) chartOCIFlags(r *ReleaseSpec) []string {
 				flags = append(flags, "--cert-file", repo.CertFile, "--key-file", repo.KeyFile)
 			}
 		}
-		if repo.Verify {
-			flags = append(flags, "--verify")
-		}
-		if repo.Keyring != "" {
-			flags = append(flags, "--keyring", repo.Keyring)
-		}
 		if repo.RegistryConfig != "" {
 			flags = append(flags, "--registry-config", repo.RegistryConfig)
 		}

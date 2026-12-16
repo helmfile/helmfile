@@ -19,6 +19,7 @@ import (
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 
 	"github.com/helmfile/helmfile/pkg/environment"
+	"github.com/helmfile/helmfile/pkg/envvar"
 	"github.com/helmfile/helmfile/pkg/event"
 	"github.com/helmfile/helmfile/pkg/exectest"
 	"github.com/helmfile/helmfile/pkg/filesystem"
@@ -7145,49 +7146,6 @@ func TestHelmState_chartOCIFlags(t *testing.T) {
 			},
 		},
 		{
-			name: "Verify enabled",
-			spec: &ReleaseSetSpec{
-				Repositories: []RepositorySpec{
-					{
-						Name:   "oci-repo",
-						URL:    "registry/repo-path",
-						OCI:    true,
-						Verify: true,
-					},
-				},
-				Releases: []ReleaseSpec{
-					{
-						Chart: "oci-repo/chartname",
-					},
-				},
-			},
-			expected: []string{
-				"--verify",
-			},
-		},
-		{
-			name: "Keyring enabled",
-			spec: &ReleaseSetSpec{
-				Repositories: []RepositorySpec{
-					{
-						Name:    "oci-repo",
-						URL:     "registry/repo-path",
-						OCI:     true,
-						Keyring: "keyring.pgp",
-					},
-				},
-				Releases: []ReleaseSpec{
-					{
-						Chart: "oci-repo/chartname",
-					},
-				},
-			},
-			expected: []string{
-				"--keyring",
-				"keyring.pgp",
-			},
-		},
-		{
 			name: "PlainHttp enabled",
 			spec: &ReleaseSetSpec{
 				Repositories: []RepositorySpec{
@@ -7241,6 +7199,63 @@ func TestHelmState_chartOCIFlags(t *testing.T) {
 			}
 			flags := st.chartOCIFlags(&tt.spec.Releases[0])
 			require.Equal(t, tt.expected, flags)
+		})
+	}
+}
+
+type pullFlagsRecordingHelm struct {
+	*exectest.Helm
+	pullFlags []string
+}
+
+func (helm *pullFlagsRecordingHelm) ChartPull(chart string, path string, flags ...string) error {
+	helm.pullFlags = flags
+	return helm.Helm.ChartPull(chart, path, flags...)
+}
+
+func TestGetOCIChart_VerifyAndKeyringFlags(t *testing.T) {
+	tests := []struct {
+		name     string
+		repo     RepositorySpec
+		release  ReleaseSpec
+		expected []string
+	}{
+		{
+			name:     "verify and keyring from repository",
+			repo:     RepositorySpec{Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: true, Keyring: "keyring.pgp"},
+			release:  ReleaseSpec{Name: "app", Chart: "oci-repo/chartname", Version: "1.0.0"},
+			expected: []string{"--verify", "--keyring", "keyring.pgp", "--version", "1.0.0"},
+		},
+		{
+			name:     "release disables verify from repository",
+			repo:     RepositorySpec{Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: true},
+			release:  ReleaseSpec{Name: "app", Chart: "oci-repo/chartname", Version: "1.0.0", Verify: new(false)},
+			expected: []string{"--version", "1.0.0"},
+		},
+		{
+			name:     "release keyring overrides repository keyring",
+			repo:     RepositorySpec{Name: "oci-repo", URL: "registry/repo-path", OCI: true, Keyring: "repo.pgp"},
+			release:  ReleaseSpec{Name: "app", Chart: "oci-repo/chartname", Version: "1.0.0", Keyring: "release.pgp"},
+			expected: []string{"--keyring", "release.pgp", "--version", "1.0.0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetChartCacheForTest()
+			t.Setenv(envvar.CacheHome, t.TempDir())
+
+			st := &HelmState{
+				ReleaseSetSpec: ReleaseSetSpec{
+					Repositories: []RepositorySpec{tt.repo},
+				},
+				logger: logger,
+				fs:     filesystem.DefaultFileSystem(),
+			}
+			helm := &pullFlagsRecordingHelm{Helm: &exectest.Helm{Helm3: true}}
+
+			_, err := st.getOCIChart(&tt.release, "", helm, ChartPrepareOptions{SkipDeps: true})
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, helm.pullFlags)
 		})
 	}
 }
