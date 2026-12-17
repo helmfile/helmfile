@@ -4933,6 +4933,12 @@ func (st *HelmState) chartVersionFlags(release *ReleaseSpec) []string {
 	return flags
 }
 
+// chartOCIFlags returns the registry transport flags for an OCI release's
+// repository: --plain-http, the TLS options, and --registry-config. It
+// deliberately omits --verify and --keyring. Both callers, getOCIChart and the
+// OCI constraint resolver, append them through appendVerifyFlags and
+// appendKeyringFlags so the release's own verify/keyring take precedence over
+// the repository's, as flagsForUpgrade does for non-OCI charts.
 func (st *HelmState) chartOCIFlags(r *ReleaseSpec) []string {
 	flags := []string{}
 	repo, _ := st.GetRepositoryAndNameFromChartName(r.Chart)
@@ -4950,12 +4956,6 @@ func (st *HelmState) chartOCIFlags(r *ReleaseSpec) []string {
 			if repo.CertFile != "" && repo.KeyFile != "" {
 				flags = append(flags, "--cert-file", repo.CertFile, "--key-file", repo.KeyFile)
 			}
-		}
-		if repo.Verify {
-			flags = append(flags, "--verify")
-		}
-		if repo.Keyring != "" {
-			flags = append(flags, "--keyring", repo.Keyring)
 		}
 		if repo.RegistryConfig != "" {
 			flags = append(flags, "--registry-config", repo.RegistryConfig)
@@ -6606,7 +6606,8 @@ func (st *HelmState) getOCIChart(release *ReleaseSpec, tempDir string, helm helm
 		}
 	}
 
-	// Download the chart
+	// Download the chart. chartOCIFlags carries only the transport flags; the
+	// release's verify/keyring take precedence over the repository's here.
 	flags := st.chartOCIFlags(release)
 	flags = st.appendVerifyFlags(flags, release)
 	flags = st.appendKeyringFlags(flags, release)
