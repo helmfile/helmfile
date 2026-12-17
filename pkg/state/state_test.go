@@ -7203,59 +7203,89 @@ func TestHelmState_chartOCIFlags(t *testing.T) {
 	}
 }
 
-type pullFlagsRecordingHelm struct {
-	*exectest.Helm
-	pullFlags []string
-}
-
-func (helm *pullFlagsRecordingHelm) ChartPull(chart string, path string, flags ...string) error {
-	helm.pullFlags = flags
-	return helm.Helm.ChartPull(chart, path, flags...)
-}
-
+// TestGetOCIChart_VerifyAndKeyringFlags verifies the flags helmfile hands to
+// `helm chart pull` for an OCI release: the repository's verify/keyring are
+// passed once, and the release's own settings take precedence over them, as
+// they already do for non-OCI charts in flagsForUpgrade. A constraint version
+// also exercises the `helm show chart` round-trip, which builds its flags the
+// same way.
 func TestGetOCIChart_VerifyAndKeyringFlags(t *testing.T) {
 	tests := []struct {
-		name     string
-		repo     RepositorySpec
-		release  ReleaseSpec
-		expected []string
+		name           string
+		repoVerify     bool
+		repoKeyring    string
+		releaseVerify  *bool
+		releaseKeyring string
+		version        string
+		wantPull       []string
+		wantShow       []string
 	}{
 		{
-			name:     "verify and keyring from repository",
-			repo:     RepositorySpec{Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: true, Keyring: "keyring.pgp"},
-			release:  ReleaseSpec{Name: "app", Chart: "oci-repo/chartname", Version: "1.0.0"},
-			expected: []string{"--verify", "--keyring", "keyring.pgp", "--version", "1.0.0"},
+			name:        "verify and keyring from repository",
+			repoVerify:  true,
+			repoKeyring: "keyring.pgp",
+			version:     "1.0.0",
+			wantPull:    []string{"--verify", "--keyring", "keyring.pgp", "--version", "1.0.0"},
 		},
 		{
-			name:     "release disables verify from repository",
-			repo:     RepositorySpec{Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: true},
-			release:  ReleaseSpec{Name: "app", Chart: "oci-repo/chartname", Version: "1.0.0", Verify: new(false)},
-			expected: []string{"--version", "1.0.0"},
+			name:          "release disables verify from repository",
+			repoVerify:    true,
+			version:       "1.0.0",
+			releaseVerify: new(false),
+			wantPull:      []string{"--version", "1.0.0"},
 		},
 		{
-			name:     "release keyring overrides repository keyring",
-			repo:     RepositorySpec{Name: "oci-repo", URL: "registry/repo-path", OCI: true, Keyring: "repo.pgp"},
-			release:  ReleaseSpec{Name: "app", Chart: "oci-repo/chartname", Version: "1.0.0", Keyring: "release.pgp"},
-			expected: []string{"--keyring", "release.pgp", "--version", "1.0.0"},
+			name:           "release keyring overrides repository keyring",
+			repoKeyring:    "repo.pgp",
+			version:        "1.0.0",
+			releaseKeyring: "release.pgp",
+			wantPull:       []string{"--keyring", "release.pgp", "--version", "1.0.0"},
+		},
+		// A constraint version adds a `helm show chart` round-trip. It must honor
+		// the same release precedence, while the pull receives the resolved tag.
+		{
+			name:           "constraint resolution honors release flags in helm show chart",
+			repoVerify:     true,
+			repoKeyring:    "keyring.pgp",
+			version:        "~1.0.0",
+			releaseVerify:  new(false),
+			releaseKeyring: "release.pgp",
+			wantPull:       []string{"--keyring", "release.pgp", "--version", "1.0.1"},
+			wantShow:       []string{"--keyring", "release.pgp", "--version", "~1.0.0"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			resetChartCacheForTest()
+			resetResolvedOCIConstraintsForTest()
 			t.Setenv(envvar.CacheHome, t.TempDir())
 
 			st := &HelmState{
 				ReleaseSetSpec: ReleaseSetSpec{
-					Repositories: []RepositorySpec{tt.repo},
+					Repositories: []RepositorySpec{{
+						Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: tt.repoVerify, Keyring: tt.repoKeyring,
+					}},
 				},
 				logger: logger,
 				fs:     filesystem.DefaultFileSystem(),
 			}
-			helm := &pullFlagsRecordingHelm{Helm: &exectest.Helm{Helm3: true}}
+			release := &ReleaseSpec{
+				Name: "app", Chart: "oci-repo/chartname", Version: tt.version,
+				Verify: tt.releaseVerify, Keyring: tt.releaseKeyring,
+			}
+			var gotShow []string
+			helm := &exectest.Helm{
+				Helm3: true,
+				ShowChartWithFlagsFunc: func(_ string, flags ...string) (chart.Metadata, error) {
+					gotShow = flags
+					return chart.Metadata{Version: "1.0.1"}, nil
+				},
+			}
 
-			_, err := st.getOCIChart(&tt.release, "", helm, ChartPrepareOptions{SkipDeps: true})
+			_, err := st.getOCIChart(release, "", helm, ChartPrepareOptions{SkipDeps: true})
 			require.NoError(t, err)
-			require.Equal(t, tt.expected, helm.pullFlags)
+			require.Equal(t, [][]string{tt.wantPull}, helm.PulledChartFlags)
+			require.Equal(t, tt.wantShow, gotShow)
 		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -34,8 +35,9 @@ type DiffKey struct {
 type Helm struct {
 	Charts               []string
 	Repo                 []string
-	RegistryLoginHost    string   // Captures the host passed to RegistryLogin
-	PulledCharts         []string // Captures the OCI chart refs passed to ChartPull
+	RegistryLoginHost    string     // Captures the host passed to RegistryLogin
+	PulledCharts         []string   // Captures the OCI chart refs passed to ChartPull
+	PulledChartFlags     [][]string // Captures the flags passed to each ChartPull, aligned with PulledCharts
 	Releases             []Release
 	Deleted              []Release
 	Linted               []Release
@@ -244,6 +246,7 @@ func (helm *Helm) TemplateRelease(name, chart string, flags ...string) error {
 func (helm *Helm) ChartPull(chart string, path string, flags ...string) error {
 	helm.sync(helm.ChartsMutex, func() {
 		helm.PulledCharts = append(helm.PulledCharts, chart)
+		helm.PulledChartFlags = append(helm.PulledChartFlags, slices.Clone(flags))
 	})
 	// Create a minimal chart structure so getOCIChart's findChartDirectory succeeds
 	chartDir := filepath.Join(path, "chart")
