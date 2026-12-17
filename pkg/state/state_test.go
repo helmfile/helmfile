@@ -7261,11 +7261,9 @@ func TestGetOCIChart_VerifyAndKeyringFlags(t *testing.T) {
 			t.Setenv(envvar.CacheHome, t.TempDir())
 
 			st := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Repositories: []RepositorySpec{{
-						Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: tt.repoVerify, Keyring: tt.repoKeyring,
-					}},
-				},
+				Repositories: []RepositorySpec{{
+					Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: tt.repoVerify, Keyring: tt.repoKeyring,
+				}},
 				logger: logger,
 				fs:     filesystem.DefaultFileSystem(),
 			}
