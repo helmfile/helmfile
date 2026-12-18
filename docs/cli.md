@@ -121,6 +121,8 @@ the build. Use `helmfile template` to render the resulting Kubernetes manifests.
 
 If `--skip-charts` flag is set, build prints the state without preparing
 charts, so it doesn't pull remote charts or run `prepare` and `cleanup` hooks.
+The versions resolved in `helmfile.lock` are still applied, so they match the
+default output.
 
 ### init
 
@@ -691,3 +693,4 @@ The CLI `--template-args` flag overrides `helmDefaults.templateArgs` on a per-in
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--skip-charts` | false | Don't prepare charts when building the state |
+| `--embed-values` | false | Read all the values files for every release and embed into the output helmfile.yaml |

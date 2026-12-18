@@ -4618,13 +4618,15 @@ releases:
 
 func TestPrint_SkipCharts(t *testing.T) {
 	tests := []struct {
-		name       string
-		skipCharts bool
-		wantPulls  int
+		name          string
+		skipCharts    bool
+		wantPulls     int
+		wantChartPath bool
 	}{
 		{
-			name:      "charts are prepared by default",
-			wantPulls: 1,
+			name:          "charts are prepared by default",
+			wantPulls:     1,
+			wantChartPath: true,
 		},
 		{
 			name:       "skip-charts prints the state without pulling charts",
@@ -4680,6 +4682,11 @@ dependencies:
 			assert.Contains(t, out, "name: podinfo")
 			assert.Contains(t, out, "version: 17.0.7", "expected version from helmfile.lock")
 			assert.Len(t, helm.PulledCharts, tt.wantPulls)
+			if tt.wantChartPath {
+				assert.Contains(t, out, "chartPath:", "expected the chart path of the pulled OCI chart")
+			} else {
+				assert.NotContains(t, out, "chartPath:", "expected no chart path because no chart was pulled")
+			}
 		})
 	}
 }

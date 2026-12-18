@@ -786,7 +786,7 @@ func (a *App) PrintDAGState(c DAGConfigProvider) error {
 }
 
 func (a *App) PrintState(c StateConfigProvider) error {
-	return a.ForEachState(func(run *Run) (_ bool, errs []error) {
+	return a.ForEachState(func(run *Run) (bool, []error) {
 		printState := func() []error {
 			if c.EmbedValues() {
 				for i := range run.state.Releases {
@@ -794,16 +794,14 @@ func (a *App) PrintState(c StateConfigProvider) error {
 
 					values, err := run.state.LoadYAMLForEmbedding(&r, r.Values, r.MissingFileHandler, r.ValuesPathPrefix)
 					if err != nil {
-						errs = []error{err}
-						return errs
+						return []error{err}
 					}
 
 					run.state.Releases[i].Values = values
 
 					secrets, err := run.state.LoadYAMLForEmbedding(&r, r.Secrets, r.MissingFileHandler, r.ValuesPathPrefix)
 					if err != nil {
-						errs = []error{err}
-						return errs
+						return []error{err}
 					}
 
 					run.state.Releases[i].Secrets = secrets
@@ -812,42 +810,37 @@ func (a *App) PrintState(c StateConfigProvider) error {
 
 			stateYaml, err := run.state.ToYaml()
 			if err != nil {
-				errs = []error{err}
-				return errs
+				return []error{err}
 			}
 
 			sourceFile, err := run.state.FullFilePath()
 			if err != nil {
-				errs = []error{err}
-				return errs
+				return []error{err}
 			}
 			fmt.Printf("---\n#  Source: %s\n\n%+v", sourceFile, stateYaml)
 
-			errs = []error{}
-			return errs
+			return nil
 		}
 
 		if c.SkipCharts() {
-			// Merge helmfile.lock versions, which chart preparation would otherwise do.
+			// Apply helmfile.lock versions, which chart preparation would otherwise do.
 			resolved, err := run.state.ResolveDeps()
 			if err != nil {
-				return false, []error{err}
+				return false, []error{fmt.Errorf("unable to resolve dependencies for %s: %w", run.state.FilePath, err)}
 			}
 			*run.state = *resolved
 			return false, printState()
 		}
 
-		err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
+		if err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
 			SkipRepos:   true,
 			SkipDeps:    true,
 			Concurrency: 2,
-		}, printState)
-
-		if err != nil {
-			errs = append(errs, err)
+		}, printState); err != nil {
+			return false, []error{err}
 		}
 
-		return false, errs
+		return false, nil
 	}, false, SetFilter(true))
 }
 
