@@ -4616,6 +4616,74 @@ releases:
 	}
 }
 
+func TestPrint_SkipCharts(t *testing.T) {
+	tests := []struct {
+		name       string
+		skipCharts bool
+		wantPulls  int
+	}{
+		{
+			name:      "charts are prepared by default",
+			wantPulls: 1,
+		},
+		{
+			name:       "skip-charts prints the state without pulling charts",
+			skipCharts: true,
+			wantPulls:  0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(envvar.CacheHome, t.TempDir())
+			valsRuntime, err := vals.New(vals.Options{CacheSize: 32})
+			require.NoError(t, err)
+			files := map[string]string{
+				"/path/to/helmfile.yaml": `repositories:
+- name: bitnami
+  url: https://charts.bitnami.com/bitnami
+releases:
+- name: podinfo
+  chart: oci://registry.example.com/charts/podinfo
+  version: 6.5.0
+- name: redis
+  chart: bitnami/redis
+  version: ">=1.0.0"
+`,
+				"/path/to/helmfile.lock": `version: v0.0.0
+digest: sha256:abc123
+generated: "2024-01-01T00:00:00Z"
+dependencies:
+- name: redis
+  repository: https://charts.bitnami.com/bitnami
+  version: 17.0.7
+`,
+			}
+			helm := &exectest.Helm{}
+			app := appWithFs(&App{
+				OverrideHelmBinary:              DefaultHelmBinary,
+				OverrideKubeContext:             "default",
+				DisableKubeVersionAutoDetection: true,
+				Env:                             "default",
+				Logger:                          newAppTestLogger(),
+				helms: map[helmKey]helmexec.Interface{
+					createHelmKey(DefaultHelmBinary, "default"): helm,
+				},
+				valsRuntime: valsRuntime,
+			}, files)
+
+			var printErr error
+			out, err := testutil.CaptureStdout(func() {
+				printErr = app.PrintState(configImpl{skipCharts: tt.skipCharts})
+			})
+			require.NoError(t, err)
+			require.NoError(t, printErr)
+			assert.Contains(t, out, "name: podinfo")
+			assert.Contains(t, out, "version: 17.0.7", "expected version from helmfile.lock")
+			assert.Len(t, helm.PulledCharts, tt.wantPulls)
+		})
+	}
+}
+
 func TestPrint_MultiStateFile(t *testing.T) {
 	files := map[string]string{
 		"/path/to/helmfile.d/first.yaml": `

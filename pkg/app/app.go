@@ -787,11 +787,7 @@ func (a *App) PrintDAGState(c DAGConfigProvider) error {
 
 func (a *App) PrintState(c StateConfigProvider) error {
 	return a.ForEachState(func(run *Run) (_ bool, errs []error) {
-		err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
-			SkipRepos:   true,
-			SkipDeps:    true,
-			Concurrency: 2,
-		}, func() []error {
+		printState := func() []error {
 			if c.EmbedValues() {
 				for i := range run.state.Releases {
 					r := run.state.Releases[i]
@@ -829,7 +825,23 @@ func (a *App) PrintState(c StateConfigProvider) error {
 
 			errs = []error{}
 			return errs
-		})
+		}
+
+		if c.SkipCharts() {
+			// Merge helmfile.lock versions, which chart preparation would otherwise do.
+			resolved, err := run.state.ResolveDeps()
+			if err != nil {
+				return false, []error{err}
+			}
+			*run.state = *resolved
+			return false, printState()
+		}
+
+		err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
+			SkipRepos:   true,
+			SkipDeps:    true,
+			Concurrency: 2,
+		}, printState)
 
 		if err != nil {
 			errs = append(errs, err)
