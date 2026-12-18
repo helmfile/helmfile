@@ -183,11 +183,14 @@ func Parse(goGetterSrc string) (*Source, error) {
 	pathComponents := strings.Split(u.Path, "@")
 	hasSelector := len(pathComponents) == 2
 	if !hasSelector {
-		dir := filepath.Dir(u.Path)
+		// u.Path is a URL path, which is slash-separated on every OS, so derive
+		// the directory with path.Dir rather than filepath.Dir, whose Windows
+		// result would carry backslashes into Dir and the getter source.
+		dir := path.Dir(u.Path)
 		if len(dir) > 0 {
 			dir = dir[1:]
 		}
-		pathComponents = []string{dir, filepath.Base(u.Path)}
+		pathComponents = []string{dir, path.Base(u.Path)}
 	}
 
 	return &Source{

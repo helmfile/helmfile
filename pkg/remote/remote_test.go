@@ -916,6 +916,15 @@ func TestParse(t *testing.T) {
 			hasSelector: true,
 		},
 		{
+			name:   "git scheme without selector",
+			input:  "git::https://git.company.org/helmfiles/global/azure.yaml?ref=master",
+			getter: "git",
+			scheme: "https",
+			dir:    "helmfiles/global",
+			file:   "azure.yaml",
+			query:  "ref=master",
+		},
+		{
 			name:   "s3 scheme",
 			input:  "s3://helm-s3-values-example/values.yaml",
 			getter: "normal",
