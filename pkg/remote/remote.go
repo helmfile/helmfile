@@ -183,11 +183,14 @@ func Parse(goGetterSrc string) (*Source, error) {
 	pathComponents := strings.Split(u.Path, "@")
 	hasSelector := len(pathComponents) == 2
 	if !hasSelector {
-		dir := filepath.Dir(u.Path)
+		// u.Path is a URL path, which is slash-separated on every OS, so derive
+		// the directory with path.Dir rather than filepath.Dir, whose Windows
+		// result would carry backslashes into Dir and the getter source.
+		dir := path.Dir(u.Path)
 		if len(dir) > 0 {
 			dir = dir[1:]
 		}
-		pathComponents = []string{dir, filepath.Base(u.Path)}
+		pathComponents = []string{dir, path.Base(u.Path)}
 	}
 
 	return &Source{
@@ -378,11 +381,19 @@ func (r *Remote) Fetch(path string, cacheDirOpt ...string) (string, error) {
 	}
 
 	if !cached || !should_cache {
+		// Parse keeps the leading "/" of Dir only when the source has an "@"
+		// selector, so add it back for sources without one. Otherwise the host
+		// and the path run together, as in "https://git.company.orghelmfiles".
+		getterDir := u.Dir
+		if getterDir != "" && !strings.HasPrefix(getterDir, "/") {
+			getterDir = "/" + getterDir
+		}
+
 		var getterSrc string
 		if u.User != "" {
-			getterSrc = fmt.Sprintf("%s://%s@%s%s", u.Scheme, u.User, u.Host, u.Dir)
+			getterSrc = fmt.Sprintf("%s://%s@%s%s", u.Scheme, u.User, u.Host, getterDir)
 		} else {
-			getterSrc = fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, u.Dir)
+			getterSrc = fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, getterDir)
 		}
 
 		if len(query) > 0 {

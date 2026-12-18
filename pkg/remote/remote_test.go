@@ -91,6 +91,71 @@ func TestRemote_HttpsGitHub(t *testing.T) {
 	}
 }
 
+// TestRemote_GitWithoutSelector checks that a go-getter source without an "@"
+// selector is passed to the getter with a "/" between the host and the path.
+func TestRemote_GitWithoutSelector(t *testing.T) {
+	testcases := []struct {
+		name         string
+		url          string
+		wantSrc      string
+		wantFile     string
+		wantCacheDir string
+	}{
+		{
+			name:         "https",
+			url:          "git::https://git.company.org/helmfiles/global/azure.yaml?ref=master",
+			wantSrc:      "git::https://git.company.org/helmfiles/global?ref=master",
+			wantFile:     "azure.yaml",
+			wantCacheDir: "https_git_company_org_helmfiles_global.ref=master",
+		},
+		{
+			name:         "ssh with user",
+			url:          "git::ssh://git@github.com/helmfile/helmfiles.git/kiam.yaml?ref=0.40.0",
+			wantSrc:      "git::ssh://git@github.com/helmfile/helmfiles.git?ref=0.40.0",
+			wantFile:     "kiam.yaml",
+			wantCacheDir: "ssh_github_com_helmfile_helmfiles_git.ref=0.40.0",
+		},
+		{
+			name:         "file at the root of the host",
+			url:          "git::https://git.company.org/azure.yaml?ref=master",
+			wantSrc:      "git::https://git.company.org?ref=master",
+			wantFile:     "azure.yaml",
+			wantCacheDir: "https_git_company_org_.ref=master",
+		},
+	}
+
+	for _, tt := range testcases {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotSrc string
+			getter := &testGetter{
+				get: func(wd, src, dst string) error {
+					gotSrc = src
+					return nil
+				},
+			}
+			testfs := testhelper.NewTestFs(map[string]string{CacheDir(): ""})
+			remote := &Remote{
+				Logger: helmexec.NewLogger(io.Discard, "debug"),
+				Home:   CacheDir(),
+				Getter: getter,
+				fs:     testfs.ToFileSystem(),
+			}
+
+			file, err := remote.Fetch(tt.url)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if gotSrc != tt.wantSrc {
+				t.Errorf("unexpected src: got %s, want %s", gotSrc, tt.wantSrc)
+			}
+			wantFile := filepath.Join(CacheDir(), tt.wantCacheDir, tt.wantFile)
+			if file != wantFile {
+				t.Errorf("unexpected file located: got %s, want %s", file, wantFile)
+			}
+		})
+	}
+}
+
 func TestRemote_SShGitHub(t *testing.T) {
 	cleanfs := map[string]string{
 		CacheDir(): "",
@@ -849,6 +914,15 @@ func TestParse(t *testing.T) {
 			file:        "path/to/dir/*.yaml",
 			query:       "ref=main",
 			hasSelector: true,
+		},
+		{
+			name:   "git scheme without selector",
+			input:  "git::https://git.company.org/helmfiles/global/azure.yaml?ref=master",
+			getter: "git",
+			scheme: "https",
+			dir:    "helmfiles/global",
+			file:   "azure.yaml",
+			query:  "ref=master",
 		},
 		{
 			name:   "s3 scheme",
