@@ -119,6 +119,11 @@ values are preserved.
 `transformers` remain in that output without triggering chart rendering during
 the build. Use `helmfile template` to render the resulting Kubernetes manifests.
 
+If `--skip-charts` flag is set, build prints the state without preparing
+charts, so it doesn't pull remote charts or run `prepare` and `cleanup` hooks.
+The versions resolved in `helmfile.lock` are still applied, so they match the
+default output.
+
 ### init
 
 The `helmfile init` sub-command checks the dependencies required for helmfile operation, such as `helm`, `helm diff plugin`, `helm secrets plugin`, `helm helm-git plugin`, `helm s3 plugin`. When it does not exist or the version is too low, it can be installed automatically.
@@ -682,3 +687,10 @@ The CLI `--template-args` flag overrides `helmDefaults.templateArgs` on a per-in
 | `--skip-charts` | false | Don't prepare charts when listing releases |
 | `--keep-temp-dir` | false | Keep temporary directory after listing |
 | `--output` | `""` | Output format: `json` for JSON output |
+
+#### build flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--skip-charts` | false | Don't prepare charts when building the state |
+| `--embed-values` | false | Read all the values files for every release and embed into the output helmfile.yaml |

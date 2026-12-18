@@ -786,28 +786,22 @@ func (a *App) PrintDAGState(c DAGConfigProvider) error {
 }
 
 func (a *App) PrintState(c StateConfigProvider) error {
-	return a.ForEachState(func(run *Run) (_ bool, errs []error) {
-		err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
-			SkipRepos:   true,
-			SkipDeps:    true,
-			Concurrency: 2,
-		}, func() []error {
+	return a.ForEachState(func(run *Run) (bool, []error) {
+		printState := func() []error {
 			if c.EmbedValues() {
 				for i := range run.state.Releases {
 					r := run.state.Releases[i]
 
 					values, err := run.state.LoadYAMLForEmbedding(&r, r.Values, r.MissingFileHandler, r.ValuesPathPrefix)
 					if err != nil {
-						errs = []error{err}
-						return errs
+						return []error{err}
 					}
 
 					run.state.Releases[i].Values = values
 
 					secrets, err := run.state.LoadYAMLForEmbedding(&r, r.Secrets, r.MissingFileHandler, r.ValuesPathPrefix)
 					if err != nil {
-						errs = []error{err}
-						return errs
+						return []error{err}
 					}
 
 					run.state.Releases[i].Secrets = secrets
@@ -816,26 +810,37 @@ func (a *App) PrintState(c StateConfigProvider) error {
 
 			stateYaml, err := run.state.ToYaml()
 			if err != nil {
-				errs = []error{err}
-				return errs
+				return []error{err}
 			}
 
 			sourceFile, err := run.state.FullFilePath()
 			if err != nil {
-				errs = []error{err}
-				return errs
+				return []error{err}
 			}
 			fmt.Printf("---\n#  Source: %s\n\n%+v", sourceFile, stateYaml)
 
-			errs = []error{}
-			return errs
-		})
-
-		if err != nil {
-			errs = append(errs, err)
+			return nil
 		}
 
-		return false, errs
+		if c.SkipCharts() {
+			// Apply helmfile.lock versions, which chart preparation would otherwise do.
+			resolved, err := run.state.ResolveDeps()
+			if err != nil {
+				return false, []error{fmt.Errorf("unable to resolve dependencies for %s: %w", run.state.FilePath, err)}
+			}
+			*run.state = *resolved
+			return false, printState()
+		}
+
+		if err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
+			SkipRepos:   true,
+			SkipDeps:    true,
+			Concurrency: 2,
+		}, printState); err != nil {
+			return false, []error{err}
+		}
+
+		return false, nil
 	}, false, SetFilter(true))
 }
 
