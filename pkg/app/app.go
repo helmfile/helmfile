@@ -182,19 +182,18 @@ func (a *App) Repos(c ReposConfigProvider) error {
 }
 
 func (a *App) Diff(c DiffConfigProvider) error {
-	var allDiffDetectedErrs []error
-
-	var affectedAny bool
-
 	summaryEnabled := false
 	if sc, ok := c.(DiffSummaryConfigProvider); ok {
 		summaryEnabled = sc.DiffSummary()
 	}
 
-	// ForEachState may visit states concurrently.
+	// ForEachState may visit states concurrently, so mu guards the results
+	// gathered across states.
 	var (
-		summaryMu   sync.Mutex
-		summaryRows []diffSummaryRow
+		mu                  sync.Mutex
+		allDiffDetectedErrs []error
+		affectedAny         bool
+		summaryRows         []diffSummaryRow
 	)
 
 	err := a.ForEachState(func(run *Run) (bool, []error) {
@@ -242,24 +241,20 @@ func (a *App) Diff(c DiffConfigProvider) error {
 
 		if summaryEnabled {
 			rows = append(rows, diffSummaryFailedPrepareRows(run.state, run.PrepareFailures)...)
-			summaryMu.Lock()
-			summaryRows = append(summaryRows, rows...)
-			summaryMu.Unlock()
 		}
 
 		if prepErr != nil {
 			errs = append(errs, prepErr)
 		}
 
-		affectedAny = affectedAny || affected
-
+		var diffDetectedErrs []error
 		for i := range errs {
 			switch e := errs[i].(type) {
 			case *state.ReleaseError:
 				switch e.Code {
 				case 2:
 					// See https://github.com/roboll/helmfile/issues/874
-					allDiffDetectedErrs = append(allDiffDetectedErrs, e)
+					diffDetectedErrs = append(diffDetectedErrs, e)
 				default:
 					criticalErrs = append(criticalErrs, e)
 				}
@@ -267,6 +262,12 @@ func (a *App) Diff(c DiffConfigProvider) error {
 				criticalErrs = append(criticalErrs, e)
 			}
 		}
+
+		mu.Lock()
+		affectedAny = affectedAny || affected
+		allDiffDetectedErrs = append(allDiffDetectedErrs, diffDetectedErrs...)
+		summaryRows = append(summaryRows, rows...)
+		mu.Unlock()
 
 		return matched, criticalErrs
 	}, c.IncludeNeeds())
@@ -386,7 +387,11 @@ func (e *MultiError) Error() string {
 }
 
 func (a *App) Lint(c LintConfigProvider) error {
-	var deferredLintErrors []error
+	// ForEachState may visit states concurrently.
+	var (
+		mu                 sync.Mutex
+		deferredLintErrors []error
+	)
 
 	err := a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		var lintErrs []error
@@ -414,7 +419,9 @@ func (a *App) Lint(c LintConfigProvider) error {
 		}
 
 		if len(lintErrs) > 0 {
+			mu.Lock()
 			deferredLintErrors = append(deferredLintErrors, lintErrs...)
+			mu.Unlock()
 		}
 
 		return
@@ -432,7 +439,11 @@ func (a *App) Lint(c LintConfigProvider) error {
 }
 
 func (a *App) Unittest(c UnittestConfigProvider) error {
-	var deferredUnittestErrors []error
+	// ForEachState may visit states concurrently.
+	var (
+		mu                     sync.Mutex
+		deferredUnittestErrors []error
+	)
 
 	err := a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		var unittestErrs []error
@@ -460,7 +471,9 @@ func (a *App) Unittest(c UnittestConfigProvider) error {
 		}
 
 		if len(unittestErrs) > 0 {
+			mu.Lock()
 			deferredUnittestErrors = append(deferredUnittestErrors, unittestErrs...)
+			mu.Unlock()
 		}
 
 		return
