@@ -275,3 +275,66 @@ func TestSelectReleasesWithIncludeNeedsCrossNamespace(t *testing.T) {
 		t.Errorf("cross-namespace include-needs: %s", d)
 	}
 }
+
+func TestSelectReleasesWithIncludeNeedsKeepsSelectedDuplicate(t *testing.T) {
+	// Two releases can share the same ID, e.g. when the same release is defined
+	// for several environments. When one of them is already selected, including
+	// the needs must not unmark the other one on top of it, which would select
+	// the same ID twice.
+	example := []byte(`releases:
+- name: frontend
+  namespace: default
+  chart: stable/testchart
+  needs:
+    - default/backend
+- name: backend
+  namespace: default
+  chart: stable/testchart
+  labels:
+    env: prod
+- name: backend
+  namespace: default
+  chart: stable/testchart
+  labels:
+    env: dev
+`)
+
+	state := stateTestEnv{
+		Files: map[string]string{
+			"/helmfile.yaml": string(example),
+		},
+		WorkDir: "/",
+	}.MustLoadState(t, "/helmfile.yaml", "default")
+
+	state.Selectors = []string{"name=frontend", "env=prod"}
+	var err error
+	state.Releases, err = state.GetReleasesWithOverrides()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Releases = state.GetReleasesWithLabels()
+
+	for _, tc := range []struct {
+		subject                string
+		includeTransitiveNeeds bool
+	}{
+		{subject: "include direct needs only"},
+		{subject: "include transitive needs", includeTransitiveNeeds: true},
+	} {
+		rs, err := state.GetSelectedReleases(true, tc.includeTransitiveNeeds)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.subject, err)
+		}
+
+		var got []string
+		for _, r := range rs {
+			got = append(got, r.Name)
+		}
+
+		// backend (prod) is already selected, so backend (dev) must stay filtered
+		want := []string{"frontend", "backend"}
+		if d := cmp.Diff(want, got); d != "" {
+			t.Errorf("%s: unexpected selection: %s", tc.subject, d)
+		}
+	}
+}

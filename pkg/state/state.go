@@ -4010,9 +4010,25 @@ func collectAllNeedsWithTransitives(filteredReleases []Release, allReleases []Re
 	return needsWithTranstives
 }
 
+// unmarkReleases unmarks the releases whose ID is in toUnmark.
+//
+// When a release with that ID is already selected, the other releases sharing the
+// same ID (e.g. the same release defined for several environments) are left filtered:
+// the need is already satisfied by the selected one, and unmarking the duplicates on
+// top of it would select the same ID more than once.
 func unmarkReleases(toUnmark map[string]struct{}, releases []Release) {
+	selectedIDs := map[string]struct{}{}
+	for _, r := range releases {
+		if !r.Filtered {
+			selectedIDs[ReleaseToID(&r.ReleaseSpec)] = struct{}{}
+		}
+	}
+
 	for i, r := range releases {
-		if _, ok := toUnmark[ReleaseToID(&r.ReleaseSpec)]; ok {
+		id := ReleaseToID(&r.ReleaseSpec)
+		_, need := toUnmark[id]
+		_, selected := selectedIDs[id]
+		if need && !selected {
 			releases[i].Filtered = false
 		}
 	}
