@@ -270,6 +270,36 @@ func (helm *execer) WithContext(ctx context.Context) Interface {
 	return &clone
 }
 
+// Cloner is the runtime contract for obtaining a copy of the executor whose
+// per-state settings (SetExtraArgs, SetEnableLiveOutput) can be changed
+// without affecting the original. Helmfile hands one executor per helm binary
+// and kube context to every state it processes, and the states of a helmfile.d
+// directory are processed concurrently, so each Run needs its own copy. It's a
+// side interface (not part of helmexec.Interface) so mock implementations
+// don't have to provide it; callers fall back to sharing the original.
+type Cloner interface {
+	Clone() Interface
+}
+
+// Clone returns a shallow copy of the execer. The copy has its own extra args,
+// while the state that must stay global for a helm binary is shared through
+// pointers: the decrypted-secret cache and its lock, and the unittest-plugin
+// detection.
+func (helm *execer) Clone() Interface {
+	clone := *helm
+	return &clone
+}
+
+// withExtraArgs returns a shallow copy of the execer with extra replaced. The
+// helm subcommands that don't accept every extra arg run on such a copy:
+// changing helm.extra in place would leak into the commands helmfile runs
+// concurrently for other releases and states through the same executor.
+func (helm *execer) withExtraArgs(extra []string) *execer {
+	clone := *helm
+	clone.extra = extra
+	return &clone
+}
+
 func (helm *execer) SetExtraArgs(args ...string) {
 	helm.extra = args
 }
@@ -369,11 +399,8 @@ func (helm *execer) AddRepo(name, repository, cafile, certfile, keyfile, usernam
 		return fmt.Errorf("empty field name")
 	}
 
-	savedExtra := helm.extra
-	helm.extra = []string{}
-	defer func() {
-		helm.extra = savedExtra
-	}()
+	// `helm repo add` doesn't take the args meant for template/install/upgrade.
+	helm = helm.withExtraArgs(nil)
 
 	var out []byte
 	var err error
@@ -429,11 +456,8 @@ func (helm *execer) AddRepo(name, repository, cafile, certfile, keyfile, usernam
 
 func (helm *execer) UpdateRepo() error {
 	helm.logger.Info("Updating repo")
-	savedExtra := helm.extra
-	helm.extra = []string{}
-	defer func() {
-		helm.extra = savedExtra
-	}()
+	// `helm repo update` doesn't take the args meant for template/install/upgrade.
+	helm = helm.withExtraArgs(nil)
 	out, err := helm.retryRepoOp("update", func() ([]byte, error) {
 		return helm.exec([]string{"repo", "update"}, map[string]string{})
 	})
@@ -602,11 +626,7 @@ func (helm *execer) BuildDeps(name, chart string, flags ...string) error {
 	helm.logger.Infof("Building dependency release=%v, chart=%v", name, chart)
 
 	// Filter out template/install/upgrade-specific flags while preserving global flags
-	savedExtra := helm.extra
-	helm.extra = filterDependencyUnsupportedFlags(helm.extra)
-	defer func() {
-		helm.extra = savedExtra
-	}()
+	helm = helm.withExtraArgs(filterDependencyUnsupportedFlags(helm.extra))
 
 	args := []string{
 		"dependency",
@@ -630,11 +650,7 @@ func (helm *execer) UpdateDeps(chart string) error {
 	helm.logger.Infof("Updating dependency %v", chart)
 
 	// Filter out template/install/upgrade-specific flags while preserving global flags
-	savedExtra := helm.extra
-	helm.extra = filterDependencyUnsupportedFlags(helm.extra)
-	defer func() {
-		helm.extra = savedExtra
-	}()
+	helm = helm.withExtraArgs(filterDependencyUnsupportedFlags(helm.extra))
 
 	args := []string{"dependency", "update", chart}
 

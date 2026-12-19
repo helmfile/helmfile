@@ -182,19 +182,18 @@ func (a *App) Repos(c ReposConfigProvider) error {
 }
 
 func (a *App) Diff(c DiffConfigProvider) error {
-	var allDiffDetectedErrs []error
-
-	var affectedAny bool
-
 	summaryEnabled := false
 	if sc, ok := c.(DiffSummaryConfigProvider); ok {
 		summaryEnabled = sc.DiffSummary()
 	}
 
-	// ForEachState may visit states concurrently.
+	// ForEachState may visit states concurrently, so mu guards the results
+	// gathered across states.
 	var (
-		summaryMu   sync.Mutex
-		summaryRows []diffSummaryRow
+		mu                  sync.Mutex
+		allDiffDetectedErrs []error
+		affectedAny         bool
+		summaryRows         []diffSummaryRow
 	)
 
 	err := a.ForEachState(func(run *Run) (bool, []error) {
@@ -242,24 +241,20 @@ func (a *App) Diff(c DiffConfigProvider) error {
 
 		if summaryEnabled {
 			rows = append(rows, diffSummaryFailedPrepareRows(run.state, run.PrepareFailures)...)
-			summaryMu.Lock()
-			summaryRows = append(summaryRows, rows...)
-			summaryMu.Unlock()
 		}
 
 		if prepErr != nil {
 			errs = append(errs, prepErr)
 		}
 
-		affectedAny = affectedAny || affected
-
+		var diffDetectedErrs []error
 		for i := range errs {
 			switch e := errs[i].(type) {
 			case *state.ReleaseError:
 				switch e.Code {
 				case 2:
 					// See https://github.com/roboll/helmfile/issues/874
-					allDiffDetectedErrs = append(allDiffDetectedErrs, e)
+					diffDetectedErrs = append(diffDetectedErrs, e)
 				default:
 					criticalErrs = append(criticalErrs, e)
 				}
@@ -267,6 +262,12 @@ func (a *App) Diff(c DiffConfigProvider) error {
 				criticalErrs = append(criticalErrs, e)
 			}
 		}
+
+		mu.Lock()
+		affectedAny = affectedAny || affected
+		allDiffDetectedErrs = append(allDiffDetectedErrs, diffDetectedErrs...)
+		summaryRows = append(summaryRows, rows...)
+		mu.Unlock()
 
 		return matched, criticalErrs
 	}, c.IncludeNeeds())
@@ -297,6 +298,20 @@ func (a *App) Diff(c DiffConfigProvider) error {
 }
 
 func (a *App) Template(c TemplateConfigProvider) error {
+	if c.OutputDir() == "" && c.OutputDirTemplate() == "" {
+		// Without --output-dir (or --output-dir-template) the rendered manifests
+		// of every release go to stdout, one block per release, for
+		// `helmfile template | kubectl apply -f -`. Processing the state files
+		// concurrently would emit the blocks in a nondeterministic order and, once
+		// a block exceeds the pipe buffer, even interleave them mid-stream. Process
+		// them one after another so the output keeps the file order and stays
+		// well-formed. Restore the original value when Template returns so the App
+		// instance is not permanently mutated (important for tests and library use).
+		prev := a.SequentialHelmfiles
+		a.SequentialHelmfiles = true
+		defer func() { a.SequentialHelmfiles = prev }()
+	}
+
 	return a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		includeCRDs := c.IncludeCRDs()
 
@@ -386,7 +401,11 @@ func (e *MultiError) Error() string {
 }
 
 func (a *App) Lint(c LintConfigProvider) error {
-	var deferredLintErrors []error
+	// ForEachState may visit states concurrently.
+	var (
+		mu                 sync.Mutex
+		deferredLintErrors []error
+	)
 
 	err := a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		var lintErrs []error
@@ -414,7 +433,9 @@ func (a *App) Lint(c LintConfigProvider) error {
 		}
 
 		if len(lintErrs) > 0 {
+			mu.Lock()
 			deferredLintErrors = append(deferredLintErrors, lintErrs...)
+			mu.Unlock()
 		}
 
 		return
@@ -432,7 +453,11 @@ func (a *App) Lint(c LintConfigProvider) error {
 }
 
 func (a *App) Unittest(c UnittestConfigProvider) error {
-	var deferredUnittestErrors []error
+	// ForEachState may visit states concurrently.
+	var (
+		mu                     sync.Mutex
+		deferredUnittestErrors []error
+	)
 
 	err := a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		var unittestErrs []error
@@ -460,7 +485,9 @@ func (a *App) Unittest(c UnittestConfigProvider) error {
 		}
 
 		if len(unittestErrs) > 0 {
+			mu.Lock()
 			deferredUnittestErrors = append(deferredUnittestErrors, unittestErrs...)
+			mu.Unlock()
 		}
 
 		return
@@ -1189,15 +1216,14 @@ func (a *App) processStateFileParallel(relPath string, defOpts LoadOpts, converg
 		return
 	}
 
-	var errs []error
 	CleanWaitGroup.Add(1)
-	var cleanErr error
-	defer func() {
-		defer CleanWaitGroup.Done()
-		cleanErr = context{app: a, st: templated, retainValues: defOpts.RetainValuesFiles}.clean(errs)
-	}()
+	defer CleanWaitGroup.Done()
 
 	processed, errs := converge(templated)
+
+	// Like the sequential path, report a failure to clean up only when nothing
+	// else failed: converge's errors already carry the bad news.
+	cleanErr := context{app: a, st: templated, retainValues: defOpts.RetainValuesFiles}.clean(errs)
 
 	if len(errs) > 0 {
 		errChan <- aggregateErrors(errs)
@@ -1542,6 +1568,15 @@ func (a *App) ForEachState(do func(*Run) (bool, []error), includeTransitiveNeeds
 		helm, err := a.getHelm(st)
 		if err != nil {
 			return false, []error{err}
+		}
+
+		// Every Run configures its executor for its own state (SetExtraArgs,
+		// SetEnableLiveOutput) while the states of a helmfile.d directory are
+		// processed concurrently, so each Run needs its own copy of the executor.
+		// Executors without Clone (test doubles, third-party implementations)
+		// keep being shared as before.
+		if cloner, ok := helm.(helmexec.Cloner); ok {
+			helm = cloner.Clone()
 		}
 
 		run, err := NewRun(st, helm, &ctx)
