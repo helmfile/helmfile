@@ -3976,7 +3976,7 @@ func unmarkNeedsAndTransitives(filteredReleases []Release, allReleases []Release
 
 func unmarkNeedsDirectOnly(filteredReleases []Release) {
 	directNeeds := collectDirectNeedsOnly(filteredReleases)
-	unmarkReleasesByNeedID(directNeeds, filteredReleases)
+	unmarkReleases(directNeeds, filteredReleases)
 }
 
 func collectDirectNeedsOnly(filteredReleases []Release) map[string]struct{} {
@@ -3991,17 +3991,6 @@ func collectDirectNeedsOnly(filteredReleases []Release) map[string]struct{} {
 		}
 	}
 	return directNeeds
-}
-
-func unmarkReleasesByNeedID(toUnmark map[string]struct{}, releases []Release) {
-	for i := range releases {
-		releaseID := ReleaseToID(&releases[i].ReleaseSpec)
-		if _, ok := toUnmark[releaseID]; ok {
-			if releases[i].Desired() {
-				releases[i].Filtered = false
-			}
-		}
-	}
 }
 
 func collectAllNeedsWithTransitives(filteredReleases []Release, allReleases []ReleaseSpec) map[string]struct{} {

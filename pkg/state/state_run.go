@@ -156,42 +156,23 @@ func GroupReleasesByDependency(releases []Release, opts PlanOptions) ([][]Releas
 	}
 
 	var selectedReleaseIDs []string
-	if len(opts.SelectedReleases) > 0 {
-		// When SelectedReleases is explicitly provided (e.g., by the delete/destroy path),
-		// use it directly to determine which releases to plan.
-		for _, r := range opts.SelectedReleases {
-			release := r
-			id := ReleaseToID(&release)
-			selectedReleaseIDs = append(selectedReleaseIDs, id)
-		}
-	} else {
-		// Otherwise, use the Filtered flag set by SelectReleases/markExcludedReleases
-		for _, r := range releases {
-			if !r.Filtered {
-				id := ReleaseToID(&r.ReleaseSpec)
-				selectedReleaseIDs = append(selectedReleaseIDs, id)
-			}
-		}
+	for _, r := range opts.SelectedReleases {
+		release := r
+		id := ReleaseToID(&release)
+		selectedReleaseIDs = append(selectedReleaseIDs, id)
 	}
 
-	// When SelectedReleases is explicitly provided, use the DAG's dependency
-	// inclusion (WithDependencies) since markExcludedReleases doesn't apply.
-	// When using the Filtered flag path (no SelectedReleases), needs are already
-	// handled by markExcludedReleases, so WithDependencies stays false.
-	withDeps := false
-	skipDepValidation := opts.SkipNeeds
-	if len(opts.SelectedReleases) > 0 {
-		withDeps = opts.IncludeNeeds
-		skipDepValidation = opts.SkipNeeds
-	} else {
-		if opts.IncludeNeeds && !opts.IncludeTransitiveNeeds {
-			skipDepValidation = true
-		}
-	}
+	// The needs of the selected releases must already be part of SelectedReleases:
+	// SelectReleases adds them according to --include-needs / --include-transitive-needs.
+	// So the DAG never pulls dependencies in on its own (WithDependencies) - doing so
+	// would always include the whole transitive chain, which is what --include-needs
+	// explicitly avoids. Validation of unmet needs is skipped only when the selection
+	// is allowed to miss the needs of needs, i.e. with --include-needs: the direct needs
+	// are selected, but their own needs are not.
+	skipDepValidation := opts.SkipNeeds || (opts.IncludeNeeds && !opts.IncludeTransitiveNeeds)
 
 	plan, err := d.Plan(dag.SortOptions{
 		Only:                selectedReleaseIDs,
-		WithDependencies:    withDeps,
 		WithoutDependencies: skipDepValidation,
 	})
 	if err != nil {

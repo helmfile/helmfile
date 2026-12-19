@@ -5,6 +5,7 @@
 # 1. --include-needs includes only direct dependencies
 # 2. --include-transitive-needs includes all transitive dependencies
 # 3. Log message shows correct count of releases matching selector (not including needs)
+# 4. sync honors the same semantics: only the selected release and its direct need are installed
 
 include_needs_case_input_dir="${cases_dir}/include-needs-transitive/input"
 include_needs_tmp=$(mktemp -d)
@@ -51,6 +52,33 @@ if ! echo "${include_needs_output}" | grep -q "name: service-d" && \
 else
     fail "service-d should never be included as it's not in the dependency chain"
 fi
+
+# Test 4: sync --include-needs should install only the selected release and its direct need
+info "Testing sync --include-needs installs only the direct need"
+${helmfile} -f ${include_needs_case_input_dir}/helmfile.yaml -l name=service-a sync --include-needs > ${include_needs_tmp}/sync-include-needs.log 2>&1 || { cat ${include_needs_tmp}/sync-include-needs.log; fail "helmfile sync --include-needs should not fail"; }
+
+synced_releases=$(${helm} list --namespace=${test_ns} -q | { grep -E "^service-[a-d]$" || true; } | sort | tr '\n' ' ')
+if [ "${synced_releases}" = "service-a service-b " ]; then
+    info "sync --include-needs correctly installed only service-a and service-b (direct need)"
+else
+    cat ${include_needs_tmp}/sync-include-needs.log
+    fail "sync --include-needs should install only service-a and service-b, got: ${synced_releases}"
+fi
+
+# Test 5: sync --include-transitive-needs should install the whole dependency chain
+info "Testing sync --include-transitive-needs installs all transitive dependencies"
+${helmfile} -f ${include_needs_case_input_dir}/helmfile.yaml -l name=service-a sync --include-transitive-needs > ${include_needs_tmp}/sync-include-transitive-needs.log 2>&1 || { cat ${include_needs_tmp}/sync-include-transitive-needs.log; fail "helmfile sync --include-transitive-needs should not fail"; }
+
+synced_releases=$(${helm} list --namespace=${test_ns} -q | { grep -E "^service-[a-d]$" || true; } | sort | tr '\n' ' ')
+if [ "${synced_releases}" = "service-a service-b service-c " ]; then
+    info "sync --include-transitive-needs correctly installed service-a, service-b and service-c"
+else
+    cat ${include_needs_tmp}/sync-include-transitive-needs.log
+    fail "sync --include-transitive-needs should install service-a, service-b and service-c, got: ${synced_releases}"
+fi
+
+# Cleanup the releases installed by this test case, so that the other cases are not affected
+${helm} delete service-a service-b service-c --namespace=${test_ns} > /dev/null 2>&1 || fail "unable to delete the releases installed by the include-needs test case"
 
 # Cleanup
 rm -rf ${include_needs_tmp}

@@ -344,3 +344,106 @@ func TestIncludeNeedsWithMultipleDirectNeeds(t *testing.T) {
 		})
 	}
 }
+
+// TestPlanReleasesWithIncludeNeeds verifies that planning keeps the selection intact:
+// with --include-needs, the DAG must not pull the needs of needs into the plan
+// (only --include-transitive-needs does), while an unmet need still fails by default.
+//
+// Dependency graph: appA -> appB -> appC
+func TestPlanReleasesWithIncludeNeeds(t *testing.T) {
+	example := []byte(`releases:
+- name: appA
+  namespace: default
+  chart: stable/testchart
+  needs:
+    - appB
+- name: appB
+  namespace: default
+  chart: stable/testchart
+  needs:
+    - appC
+- name: appC
+  namespace: default
+  chart: stable/testchart
+`)
+
+	testcases := []struct {
+		name                   string
+		includeNeeds           bool
+		includeTransitiveNeeds bool
+		want                   [][]string
+		wantErr                bool
+	}{
+		{
+			name:    "no include flags - unselected need fails the plan",
+			wantErr: true,
+		},
+		{
+			name:         "include-needs - only the direct need is planned",
+			includeNeeds: true,
+			want:         [][]string{{"appB"}, {"appA"}},
+		},
+		{
+			name:                   "include-transitive-needs - the whole chain is planned",
+			includeNeeds:           true,
+			includeTransitiveNeeds: true,
+			want:                   [][]string{{"appC"}, {"appB"}, {"appA"}},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := stateTestEnv{
+				Files: map[string]string{
+					"/helmfile.yaml": string(example),
+				},
+				WorkDir: "/",
+			}.MustLoadState(t, "/helmfile.yaml", "default")
+
+			state.Selectors = []string{"name=appA"}
+
+			var err error
+			state.Releases, err = state.GetReleasesWithOverrides()
+			if err != nil {
+				t.Fatalf("GetReleasesWithOverrides failed: %v", err)
+			}
+			state.Releases = state.GetReleasesWithLabels()
+
+			selected, err := state.GetSelectedReleases(tc.includeNeeds, tc.includeTransitiveNeeds)
+			if err != nil {
+				t.Fatalf("GetSelectedReleases failed: %v", err)
+			}
+
+			groups, err := state.PlanReleases(PlanOptions{
+				SelectedReleases:       selected,
+				IncludeNeeds:           tc.includeNeeds,
+				IncludeTransitiveNeeds: tc.includeTransitiveNeeds,
+			})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected PlanReleases to fail on the unselected need, got %v", releaseGroupNames(groups))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PlanReleases failed: %v", err)
+			}
+
+			if d := cmp.Diff(tc.want, releaseGroupNames(groups)); d != "" {
+				t.Errorf("unexpected release groups: want (-), got (+):\n%s", d)
+			}
+		})
+	}
+}
+
+func releaseGroupNames(groups [][]Release) [][]string {
+	names := make([][]string, 0, len(groups))
+	for _, group := range groups {
+		var groupNames []string
+		for _, r := range group {
+			groupNames = append(groupNames, r.Name)
+		}
+		names = append(names, groupNames)
+	}
+	return names
+}

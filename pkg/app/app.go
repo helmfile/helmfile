@@ -1566,9 +1566,9 @@ var (
 //
 // includeNeeds and includeTransitiveNeeds control whether releases reachable
 // via "needs" are un-filtered when SetFilter(true) is used: includeNeeds
-// unmarks only the direct needs (via unmarkNeedsDirectOnly) and takes
-// precedence, while includeTransitiveNeeds unmarks the whole dependency chain
-// (via collectNeedsWithTransitives).
+// unmarks only the direct needs (via unmarkNeedsDirectOnly), while
+// includeTransitiveNeeds unmarks the whole dependency chain (via
+// collectNeedsWithTransitives) and takes precedence over includeNeeds.
 // Callers that support --include-needs should pass c.IncludeNeeds() and
 // c.IncludeTransitiveNeeds() (the former is true for both --include-needs and
 // --include-transitive-needs) so that chart preparation and early filtering
