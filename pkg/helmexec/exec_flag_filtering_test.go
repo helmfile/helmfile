@@ -249,29 +249,29 @@ func TestFilterDependencyFlags_TemplateSpecificFlags(t *testing.T) {
 }
 
 // TestToKebabCase tests the toKebabCase conversion function
-// Note: Current implementation has limitations with consecutive uppercase letters (acronyms)
 func TestToKebabCase(t *testing.T) {
 	testCases := []struct {
 		input    string
 		expected string
-		note     string
 	}{
-		{"SkipRefresh", "skip-refresh", ""},
-		{"KubeContext", "kube-context", ""},
-		{"BurstLimit", "burst-limit", ""},
-		{"QPS", "q-p-s", "Known limitation: consecutive caps become separate words"},
-		{"Debug", "debug", ""},
-		{"InsecureSkipTLSverify", "insecure-skip-t-l-sverify", "Known limitation: TLS acronym"},
-		{"RepositoryConfig", "repository-config", ""},
+		{"SkipRefresh", "skip-refresh"},
+		{"KubeContext", "kube-context"},
+		{"BurstLimit", "burst-limit"},
+		{"QPS", "qps"},
+		{"Debug", "debug"},
+		{"InsecureSkipTLSverify", "insecure-skip-tls-verify"},
+		{"InsecureSkipTLSVerify", "insecure-skip-tls-verify"},
+		{"KubeTLSServerName", "kube-tls-server-name"},
+		{"PlainHTTP", "plain-http"},
+		{"RepositoryConfig", "repository-config"},
+		{"UserID", "user-id"},
+		{"XMLParser", "xml-parser"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.input, func(t *testing.T) {
 			output := toKebabCase(tc.input)
 			if output != tc.expected {
-				if tc.note != "" {
-					t.Logf("Note: %s", tc.note)
-				}
 				t.Errorf("toKebabCase(%s) = %s, want %s", tc.input, output, tc.expected)
 			}
 		})
@@ -312,6 +312,9 @@ func TestGetSupportedDependencyFlags_ContainsExpectedFlags(t *testing.T) {
 		"-n", // Short form is added explicitly
 		"--kube-context",
 		"--burst-limit",
+		"--insecure-skip-tls-verify",
+		"--plain-http",
+		"--qps",
 	}
 
 	for _, flag := range expectedFlags {
@@ -323,6 +326,22 @@ func TestGetSupportedDependencyFlags_ContainsExpectedFlags(t *testing.T) {
 	// Note: Some flags may not be present due to toKebabCase limitations
 	// - "Namespace" field becomes "--namespace" but may not match "--namespace="
 	// - "Kubeconfig" field becomes "--kubeconfig"
-	// - "QPS" field becomes "--q-p-s" (not "--qps")
 	t.Logf("Total flags discovered via reflection: %d", len(supportedFlags))
+}
+
+// TestGetSupportedDependencyFlags_AcronymFlags verifies that dependency flags whose
+// field names contain an acronym are found for both Helm 3 and Helm 4, so that e.g.
+// --plain-http is passed to helm dependency build instead of being dropped.
+func TestGetSupportedDependencyFlags_AcronymFlags(t *testing.T) {
+	for _, helm4 := range []string{"", "1"} {
+		t.Run("HELMFILE_HELM4="+helm4, func(t *testing.T) {
+			t.Setenv("HELMFILE_HELM4", helm4)
+			supportedFlags := getSupportedDependencyFlags()
+			for _, flag := range []string{"--insecure-skip-tls-verify", "--plain-http", "--qps"} {
+				if !supportedFlags[flag] {
+					t.Errorf("expected flag %s not found in supported flags map", flag)
+				}
+			}
+		})
+	}
 }

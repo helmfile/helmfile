@@ -505,17 +505,45 @@ func (helm *execer) RegistryLogin(repository, username, password, caFile, certFi
 	return err
 }
 
-// toKebabCase converts a PascalCase or camelCase string to kebab-case.
-// e.g., "SkipRefresh" -> "skip-refresh", "KubeContext" -> "kube-context"
+// kebabInitialisms are acronyms that end a word even when a lower-case
+// letter follows, as in Helm 3's action.Dependency.InsecureSkipTLSverify.
+var kebabInitialisms = []string{"TLS"}
+
+// toKebabCase converts a PascalCase or camelCase string to kebab-case, keeping
+// a run of capitals (an acronym) together as one word.
+// e.g., "SkipRefresh" -> "skip-refresh", "KubeContext" -> "kube-context",
+// "PlainHTTP" -> "plain-http", "InsecureSkipTLSverify" -> "insecure-skip-tls-verify"
 func toKebabCase(s string) string {
-	var result strings.Builder
-	for i, r := range s {
-		if i > 0 && unicode.IsUpper(r) {
-			result.WriteRune('-')
+	r := []rune(s)
+	initialismAt := func(i int) int {
+		for _, w := range kebabInitialisms {
+			if strings.HasPrefix(string(r[i:]), w) {
+				return len(w)
+			}
 		}
-		result.WriteRune(unicode.ToLower(r))
+		return 0
 	}
-	return result.String()
+
+	var words []string
+	for i := 0; i < len(r); {
+		j := i + 1
+		switch {
+		case initialismAt(i) > 0:
+			j = i + initialismAt(i)
+		case unicode.IsUpper(r[i]) && j < len(r) && unicode.IsUpper(r[j]):
+			// An acronym runs until the capital that starts the next word.
+			for j < len(r) && unicode.IsUpper(r[j]) && (j+1 >= len(r) || !unicode.IsLower(r[j+1])) && initialismAt(j) == 0 {
+				j++
+			}
+		default:
+			for j < len(r) && !unicode.IsUpper(r[j]) {
+				j++
+			}
+		}
+		words = append(words, strings.ToLower(string(r[i:j])))
+		i = j
+	}
+	return strings.Join(words, "-")
 }
 
 // getSupportedDependencyFlags returns a map of supported flags for helm dependency commands.
