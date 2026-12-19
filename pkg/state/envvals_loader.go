@@ -36,7 +36,9 @@ func NewEnvironmentValuesLoader(storage *Storage, fs *filesystem.FileSystem, log
 	}
 }
 
-func (ld *EnvironmentValuesLoader) LoadEnvironmentValues(missingFileHandler *string, valuesEntries []any, ctxEnv *environment.Environment, envName string, mergeStrategy string) (map[string]any, error) {
+// LoadEnvironmentValues loads and merges the given values entries. The opts are
+// applied when resolving the values files, e.g. to ignore a missing git branch.
+func (ld *EnvironmentValuesLoader) LoadEnvironmentValues(missingFileHandler *string, valuesEntries []any, ctxEnv *environment.Environment, envName string, mergeStrategy string, opts ...resolveFileOption) (map[string]any, error) {
 	switch mergeStrategy {
 	case "", MergeStrategyOverride, MergeStrategyFallback:
 	default:
@@ -52,7 +54,7 @@ func (ld *EnvironmentValuesLoader) LoadEnvironmentValues(missingFileHandler *str
 	for _, entry := range valuesEntries {
 		switch strOrMap := entry.(type) {
 		case string:
-			files, skipped, err := ld.storage.resolveFile(missingFileHandler, "environment values", entry.(string))
+			files, skipped, err := ld.storage.resolveFile(missingFileHandler, "environment values", entry.(string), opts...)
 			if err != nil {
 				return nil, err
 			}

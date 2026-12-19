@@ -139,17 +139,17 @@ Under `fallback`:
 - Within a single `values:` entry that expands to multiple files (e.g. via a glob), the **first** file in the expansion wins.
 - A later `.gotmpl` values file can reference values from earlier files via `.Values`, so derived defaults work natively:
 
-  ```yaml
-  # cluster-specific.yaml
-  cluster:
-    domain: prod.example.com
-  ```
+```yaml
+# cluster-specific.yaml
+cluster:
+  domain: prod.example.com
+```
 
-  ```yaml
-  # shared-defaults.yaml.gotmpl
-  service:
-    domain: "service.{{ .Values.cluster.domain }}"
-  ```
+```yaml
+# shared-defaults.yaml.gotmpl
+service:
+  domain: "service.{{ .Values.cluster.domain }}"
+```
 
   → `service.domain: service.prod.example.com`. Under `mergeStrategy: override` this cross-file template reference is not available.
 
@@ -248,6 +248,10 @@ environments:
 
 **Important:** An empty array `[]` has no nils, so it **replaces entirely**. This is intentional: explicitly setting an empty array clears the base array.
 
+**Nested arrays:** An array inside an array follows the same rule. Once the outer array is merged
+element-by-element, a nested array that contains `nil` is merged the same way, and a nested array
+without `nil` replaces the base one.
+
 #### 2. CLI Override Strategy (Element-by-Element Merge)
 
 For `--state-values-set` CLI overrides, arrays are **always merged element-by-element**:
@@ -255,6 +259,9 @@ For `--state-values-set` CLI overrides, arrays are **always merged element-by-el
 ```bash
 # This only changes index 0, preserves other indices
 helmfile --state-values-set 'servers[0]=prod1.example.com' sync
+
+# Indexes nest like in Helm's --set: this only changes index 1 of the array at index 0
+helmfile --state-values-set 'matrix[0][1]=x' sync
 ```
 
 #### 3. Environment Values (Replace by Default)
@@ -266,46 +273,46 @@ Within environment values files (yaml/yaml.gotmpl/hcl), arrays use sparse auto-d
 **Recommendation:** To avoid confusion, treat arrays in one of these ways:
 
 1. **Complete replacement** (default for most cases)
-   ```yaml
-   # Override array completely
-   environments:
-     production:
-       values:
-         - servers: [prod1.example.com, prod2.example.com, prod3.example.com]
-   ```
+```yaml
+# Override array completely
+environments:
+  production:
+    values:
+      - servers: [prod1.example.com, prod2.example.com, prod3.example.com]
+```
 
 2. **Sparse array merge** (using explicit nil/null values)
-   ```yaml
-   # Merge specific array indices
-   environments:
-     production:
-       values:
-         - servers:
-             - prod1.example.com  # index 0: override
-             - null                 # index 1: preserve from base
-             - prod3.example.com    # index 2: add new
-   ```
+```yaml
+# Merge specific array indices
+environments:
+  production:
+    values:
+      - servers:
+          - prod1.example.com  # index 0: override
+          - null                 # index 1: preserve from base
+          - prod3.example.com    # index 2: add new
+```
 
 3. **Use maps instead of arrays** (recommended for complex configurations)
-   ```yaml
-   # Use maps for better control and merging
-   servers:
-     server1:
-       host: server1.example.com
-       enabled: true
-     server2:
-       host: server2.example.com
-       enabled: true
-   
-   # Environment can add or override specific servers
-   environments:
-     production:
-       values:
-         - servers:
-             server3:
-               host: prod3.example.com
-               enabled: true
-   ```
+```yaml
+# Use maps for better control and merging
+servers:
+  server1:
+    host: server1.example.com
+    enabled: true
+  server2:
+    host: server2.example.com
+    enabled: true
+
+# Environment can add or override specific servers
+environments:
+  production:
+    values:
+      - servers:
+          server3:
+            host: prod3.example.com
+            enabled: true
+```
 
 ## Release-Level Values
 
@@ -369,76 +376,76 @@ Here's the complete data flow when running `helmfile sync`:
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────────┐
-│                         HELMFILE DATA FLOW                                  │
+│                         HELMFILE DATA FLOW                                          │
 └─────────────────────────────────────────────────────────────────────────────────────┘
 
 1. INITIALIZATION PHASE (app.go, desired_state_file_loader.go)
    ┌──────────────────┐
-   │ Parse CLI flags │ ──> --state-values-set / --state-values-file
+   │ Parse CLI flags  │ ──> --state-values-set / --state-values-file
    └──────────────────┘
            │
            ▼
    ┌──────────────────────────────────────────────────────────────────────────┐
-   │ Create Environment {                                               │
-   │   Name: "default" or --environment value                        │
-   │   Defaults: {} (will hold root-level values:)                  │
-   │   Values: {} (will hold environment values + secrets)          │
-   │   CLIOverrides: <parsed CLI values> (highest priority)    │
-   │ }                                                                   │
+   │ Create Environment {                                                     │
+   │   Name: "default" or --environment value                                 │
+   │   Defaults: {} (will hold root-level values:)                            │
+   │   Values: {} (will hold environment values + secrets)                    │
+   │   CLIOverrides: <parsed CLI values> (highest priority)                   │
+   │ }                                                                        │
    └──────────────────────────────────────────────────────────────────────────┘
 
 2. LOAD PHASE (for each helmfile.yaml) (create.go: LoadEnvValues)
    ┌──────────────┐
-   │ bases:        │ ──> Load and merge base files (if any)
+   │ bases:       │ ──> Load and merge base files (if any)
    └──────────────┘
            │
            ▼
    ┌──────────────────────────────────────────────────────────────────────────┐
-   │ values: (root-level)│ ──> Load via loadValuesEntries()                            │
-   │                    │     Store in Environment.Defaults                              │
+   │ values: (root-level) │ ──> Load via loadValuesEntries()                  │
+   │                      │     Store in Environment.Defaults                 │
    └──────────────────────────────────────────────────────────────────────────┘
            │
            ▼
-   ┌──────────────────────────────────────────────────────────────────────────┐
-   │ environments:      │ ──> loadEnvValues() processes in order:                   │
-   │                      │     1. Decrypt all secrets (HCL and non-HCL)                  │
-   │                      │     2. Load environment values:                                 │
-   │                      │        - yaml/yaml.gotmpl files (merged)                        │
+   ┌───────────────────────────────────────────────────────────────────────────────────┐
+   │ environments:        │ ──> loadEnvValues() processes in order:                    │
+   │                      │     1. Decrypt all secrets (HCL and non-HCL)               │
+   │                      │     2. Load environment values:                            │
+   │                      │        - yaml/yaml.gotmpl files (merged)                   │
    │                      │        - HCL files incl. decrypted HCL (merged)            │
    │                      │     3. Merge non-HCL decrypted secrets (highest priority)  │
-   │                      │     Store result in Environment.Values                          │
-   └──────────────────────────────────────────────────────────────────────────┘
+   │                      │     Store result in Environment.Values                     │
+   └───────────────────────────────────────────────────────────────────────────────────┘
            │
            ▼
    ┌───────────────────────────────────────────────────────────────────┐
-   │ Update Environment from ctxEnv and overrodeEnv:                     │
-   │   - Merge ctxEnv values (for multi-part helmfiles)                 │
-   │   - Merge overrodeEnv (CLIOverrides already included here)         │
+   │ Update Environment from ctxEnv and overrodeEnv:                   │
+   │   - Merge ctxEnv values (for multi-part helmfiles)                │
+   │   - Merge overrodeEnv (CLIOverrides already included here)        │
    └───────────────────────────────────────────────────────────────────┘
 
 3. FINAL MERGE PHASE (environment.go: GetMergedValues)
-   ┌───────────────────────────────────────────────────────────────────┐
-   │ GetMergedValues() called when accessing .Values in templates:      │
-   │   result = {}                                                        │
-   │   result = merge(result, Defaults)      # Root-level values:        │
-   │   result = merge(result, Values)        # Environment values+secrets│
-   │   result = merge(result, CLIOverrides)  # CLI flags (highest priority)│
-   │                                                                     │
+   ┌────────────────────────────────────────────────────────────────────────┐
+   │ GetMergedValues() called when accessing .Values in templates:          │
+   │   result = {}                                                          │
+   │   result = merge(result, Defaults)      # Root-level values:           │
+   │   result = merge(result, Values)        # Environment values+secrets   │
+   │   result = merge(result, CLIOverrides)  # CLI flags (highest priority) │
+   │                                                                        │
    │ Special: CLIOverrides uses ArrayMergeStrategyMerge (element-by-element)│
    │         Defaults and Values use ArrayMergeStrategySparse (auto-detect) │
-   └───────────────────────────────────────────────────────────────────┘
+   └────────────────────────────────────────────────────────────────────────┘
            │
            ▼
    ┌───────────────────────────────────────────────────────────────────┐
-   │ state.RenderedValues = result                                    │
+   │ state.RenderedValues = result                                     │
    │ Accessible via {{ .Values.KEY }} in all templates                 │
    └───────────────────────────────────────────────────────────────────┘
 
 4. TEMPLATE RENDERING PHASE
    ┌──────────────────────────────────────────────┐
-   │ Render helmfile.yaml templates             │
-   │ Render .gotmpl values files                │
-   │ Prepare release-specific values            │
+   │ Render helmfile.yaml templates               │
+   │ Render .gotmpl values files                  │
+   │ Prepare release-specific values              │
    └──────────────────────────────────────────────┘
 
 5. HELM EXECUTION PHASE

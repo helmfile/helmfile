@@ -24,6 +24,7 @@ A `helmfile.yaml` has these top-level sections:
 | `defaultInherit` | Default template(s) for all releases to inherit |
 | `hooks` | Global lifecycle hooks |
 | `apiVersions` / `kubeVersion` | Kubernetes version capabilities |
+| `llm` | OpenAI-compatible LLM config for `helmfile doctor` (optional) |
 
 ## Full Reference
 
@@ -87,15 +88,23 @@ lockFilePath: path/to/lock.file
 # In other words, unset values results in no flags passed to helm.
 # See the helm usage (helm SUBCOMMAND -h) for more info on default values when those flags aren't provided.
 helmDefaults:
+  # --kube-context, the top-level kubeContext, a release's own kubeContext and an environment's
+  # kubeContext take precedence over this one.
   kubeContext: kube-context          #dedicated default key for kube-context (--kube-context)
   cleanupOnFail: false               #dedicated default key for helm flag --cleanup-on-fail
   # additional and global args passed to helm (default "")
+  # a flag written as --flag= keeps its explicit empty value while a bare --flag is passed through unchanged
   args:
     - "--set k=v"
   diffArgs:
     - "--suppress-secrets"
   syncArgs:
     - "--labels=app.kubernetes.io/managed-by=helmfile"
+  # extra args appended to the helm template / helm diff rendering (default "").
+  # most commonly "--dry-run=server" to enable the helm lookup() function.
+  # overridden by the --template-args CLI flag on a per-invocation basis.
+  templateArgs:
+    - "--dry-run=server"
   # verify the chart before upgrading (only works with packaged charts not directories) (default false)
   verify: true
   keyring: path/to/keyring.gpg
@@ -110,7 +119,8 @@ helmDefaults:
   waitForJobs: true
   # time in seconds to wait for any individual Kubernetes operation (like Jobs for hooks, and waits on pod/pvc/svc/deployment readiness) (default 300)
   timeout: 600
-  # performs pods restart for the resource if applicable (default false)
+  # performs pods restart for the resource if applicable (default false).
+  # Ignored with a warning on Helm 4, which removed --recreate-pods.
   recreatePods: true
   # forces resource update through delete/recreate if needed (default false)
   force: false
@@ -123,8 +133,24 @@ helmDefaults:
   # When set to `true`, skips running `helm dep up` and `helm dep build` on this release's chart.
   # Useful when the chart is broken, like seen in https://github.com/roboll/helmfile/issues/1547
   skipDeps: false
+  # When set to `true` (default), resolves an OCI chart's semver constraint
+  # (e.g. `~1`, `^2.0.0`, `*`, `1.x`, or any version that is not a
+  # fully-qualified `X.Y.Z` semver — including partial versions like `1` or
+  # `1.2`, which helm resolves as floating ranges) to a concrete registry tag
+  # before deriving the on-disk cache path under `$XDG_CACHE_HOME/helmfile`.
+  # This keeps the cache content-addressable so a newer matching tag is picked
+  # up on the next run instead of the previously-resolved (now stale) version.
+  # Set to `false` to preserve the pre-fix behavior of caching under the raw
+  # constraint string. Resolution is also skipped when skipRefresh is enabled
+  # (CLI `--skip-refresh`, per-release, or here): helmfile then reuses whatever
+  # a previous run resolved. Releases with no `version:` at all are also
+  # unaffected: helm picks the latest tag at pull time and helmfile caches it
+  # under a version-less path (same as before this setting existed). Exact
+  # `X.Y.Z` versions (e.g. `1.0.1`) and non-OCI releases are unaffected. See
+  # issue #2766.
+  resolveOCIVersions: true
   # If set to true, reuses the last release's values and merges them with ones provided in helmfile.
-  # This attribute, can be overriden in CLI with --reset/reuse-values flag of apply/sync/diff subcommands
+  # This attribute, can be overridden in CLI with --reset/reuse-values flag of apply/sync/diff subcommands
   reuseValues: false
   # propagate `--post-renderer` to helmv3 template and helm install
   postRenderer: "path/to/postRenderer"
@@ -167,7 +193,7 @@ releases:
       foo: bar
     chart: roboll/vault-secret-manager     # the chart being installed to create this release, referenced by `repository/chart` syntax
     version: ~1.24.1                       # the semver of the chart. range constraint is supported
-    condition: vault.enabled               # The values lookup key for filtering releases. Corresponds to the boolean value of `vault.enabled`, where `vault` is an arbitrary value
+    condition: vault.enabled               # Filters releases by the boolean value at `vault.enabled`. Can also be set directly to true or false.
     missingFileHandler: Warn # set to either "Error" or "Warn". "Error" instructs helmfile to fail when unable to find a values or secrets file. When "Warn", it prints the file and continues.
     missingFileHandlerConfig:
       # Ignores missing git branch error so that the Debug/Info/Warn handler can treat a missing branch as non-error.
@@ -232,7 +258,7 @@ releases:
     # waitRetries: 3
     waitForJobs: true
     timeout: 60
-    recreatePods: true
+    recreatePods: true # ignored with a warning on Helm 4
     force: false
     reuseValues: false
     # set `false` to uninstall this release on sync.  (default true)
@@ -240,8 +266,12 @@ releases:
     # Defines the strategy to use when updating. Possible value is:
     # - "reinstallIfForbidden": Performs an uninstall before the update only if the update is forbidden (e.g., due to permission issues or conflicts).
     updateStrategy: ""
-    # restores previous state in case of failed release (default false)
+    # restores previous state in case of failed release (default false).
+    # On Helm 4+ this emits --rollback-on-failure (the successor to the deprecated --atomic).
     atomic: true
+    # restores previous state on a failed release via the Helm 4 --rollback-on-failure flag
+    # (default false). Requires Helm 4 or greater. Mutually exclusive with atomic.
+    rollbackOnFailure: false
     # when true, cleans up any new resources created during a failed release (default false)
     cleanupOnFail: false
     # --kube-context to be passed to helm commands
@@ -255,6 +285,7 @@ releases:
     # passes --disable-validation to helm diff plugin, this requires diff plugin >= 3.1.2
     # It is useful when any release contains custom resources for CRDs that is not yet installed onto the cluster.
     # https://github.com/roboll/helmfile/pull/1618
+    # To apply this to all releases without editing each one, use the --skip-diff-validation-on-install CLI flag.
     disableValidationOnInstall: false
     # passes --disable-openapi-validation to helm diff plugin, this requires diff plugin >= 3.1.2
     # It may be helpful to deploy charts with helm api v1 CRDS
@@ -386,7 +417,11 @@ environments:
       # Ignores missing git branch error so that the Debug/Info/Warn handler can treat a missing branch as non-error.
       # See https://github.com/helmfile/helmfile/issues/392
       ignoreMissingGitBranch: true
-    # kubeContext to use for this environment
+    # kubeContext to use for this environment. It takes precedence over helmDefaults.kubeContext;
+    # a release's own kubeContext, the top-level kubeContext and the --kube-context flag take
+    # precedence over it.
+    # A sub-helmfile with `inherits: [environments]` uses the parent environment's kubeContext too; if the
+    # sub-helmfile declares the same environment with its own kubeContext, that one wins.
     kubeContext: kube-context
 
 #
@@ -431,12 +466,29 @@ The following `helmDefaults` fields are also available but not shown in the exam
 | `enableDNS` | bool | false | Enable DNS lookups when rendering templates |
 | `skipCRDs` | bool | false | Skip CRDs during installation |
 | `skipRefresh` | bool | false | Skip running `helm dependency up` |
+| `resolveOCIVersions` | bool | true | Resolve OCI semver constraints (e.g. `~1`, `^2.0.0`, `*`, `1.x`, and partial versions like `1.2` that helm treats as floating ranges) to concrete registry tags before deriving the shared cache path. Prevents stale cache hits after new matching tags are published. Set to `false` to keep the pre-fix behavior. Skipped when `skipRefresh` is enabled (CLI `--skip-refresh`, per-release, or `helmDefaults`). Only affects OCI releases with a non-exact version. See issue #2766 |
+| `atomic` | bool | false | Restore previous state on a failed install/upgrade. On Helm 4+ emits `--rollback-on-failure` (the successor to the deprecated `--atomic`); on older Helm emits `--atomic` |
+| `rollbackOnFailure` | bool | false | Restore previous state on a failed install/upgrade via the Helm 4 `--rollback-on-failure` flag. Requires Helm 4 or greater. Mutually exclusive with `atomic` |
 | `forceConflicts` | bool | false | Force server-side apply changes against conflicts (Helm 4 only) |
 | `takeOwnership` | bool | false | Take ownership of existing resources |
+| `serverSide` | string | | Controls the helm 4 `--server-side` flag. Must be `"true"`, `"false"`, or `"auto"` (Helm 4 only) |
 | `trackMode` | string | `""` | Default tracking mode for resources. See [Advanced Features](advanced-features.md#resource-tracking-with-kubedog) |
+| `helmStuckGrace` | int | 0 | With `trackMode: kubedog`, seconds to wait after every tracked resource has converged while the helm process is still running, before helmfile sends SIGINT to helm. `0` disables it. Used when neither the release nor `--helm-stuck-grace` sets a value greater than 0 |
 | `disableAutoDetectedKubeVersionForDiff` | bool | false | Disable auto-detected kubeVersion being passed to helm diff |
 
 ### Additional release fields
+
+#### Condition
+
+`condition` controls whether a release is enabled. An empty condition enables the release. A direct `true` or `false` value is treated as a literal boolean and bypasses values lookup. Any other condition must be a values lookup path ending in `.enabled`, such as `vault.enabled`.
+
+#### Continue On Error
+
+`continueOnError` defaults to `false`. When set to `true`, Helmfile keeps processing independent releases after this release fails, but any release that depends on it is skipped with an explicit error such as `release "backend" was skipped because dependency "database" failed`.
+
+This setting only changes Helmfile orchestration. It does not change Helm's per-release rollback behavior (`atomic`, `rollbackOnFailure`, `cleanupOnFail`, `wait`, `waitForJobs`, `trackMode`, hooks, or `reinstallIfForbidden`), and it does not turn a release failure into a successful command. `helmfile sync` and the sync phase of `helmfile apply` still exit with a non-zero status when any release fails. For `apply`, diff and chart-preparation failures remain fatal and are not converted into tolerated release errors.
+
+`conditionTemplate` is evaluated before `condition` is checked. It must render to a boolean value; when both `condition` and `conditionTemplate` are set, the rendered `conditionTemplate` value replaces `condition`. Like other `*Template` fields, `conditionTemplate` is not evaluated by the `list` command.
 
 The following per-release fields are also available:
 
@@ -445,17 +497,20 @@ The following per-release fields are also available:
 | `valuesTemplate` | list | | Like `values` but template expressions are rendered before being passed to Helm |
 | `setTemplate` | list | | Like `set` but template expressions are rendered before being passed to Helm |
 | `apiVersions` | list | | Per-release API versions (overrides top-level `apiVersions`) |
-| `kubeVersion` | string | | Per-release kube version (overrides top-level `kubeVersion`) |
+| `kubeVersion` | string | | Per-release kube version (overrides top-level `kubeVersion`). For `helm diff`, a release-level `kubeVersion` takes precedence over the auto-detected cluster version |
 | `valuesPathPrefix` | string | | Prefix for values file paths |
 | `verifyTemplate` | string | | Templated verify flag (e.g., `{{ .Values.verify \| default "false" }}`) |
 | `waitTemplate` | string | | Templated wait flag |
 | `installedTemplate` | string | | Templated installed flag |
+| `conditionTemplate` | string | | Templated condition flag. Must render to a boolean. When set with `condition`, the rendered value replaces `condition` |
 | `adopt` | list | | List of resources to adopt (passes `--adopt` to Helm) |
 | `forceGoGetter` | bool | false | Force go-getter URL parsing for the chart field. Useful when go-getter URL parsing fails unexpectedly |
 | `forceNamespace` | string | | Force namespace on all K8s resources rendered by the chart, even when the template doesn't use `{{ .Namespace }}`. Use with caution |
 | `skipRefresh` | bool | false | Per-release skip for `helm dependency up` |
+| `resolveOCIVersions` | bool | inherited | Per-release override of the `helmDefaults.resolveOCIVersions` setting |
 | `disableAutoDetectedKubeVersionForDiff` | bool | false | Disable auto-detected kubeVersion for helm diff on this release |
 | `takeOwnership` | bool | false | Take ownership of existing resources for this release |
+| `serverSide` | string | | Controls the helm 4 `--server-side` flag for this release. Must be `"true"`, `"false"`, or `"auto"` (Helm 4 only) |
 | `forceConflicts` | bool | false | Force server-side apply against conflicts (Helm 4 only) |
 | `description` | string | | Description of the release |
 | `enableDNS` | bool | false | Enable DNS lookups when rendering templates |
@@ -468,12 +523,17 @@ See [Advanced Features](advanced-features.md#resource-tracking-with-kubedog) for
 |-------|------|---------|-------------|
 | `trackMode` | string | `""` | Track mode: `helm`, `helm-legacy`, or `kubedog` |
 | `trackTimeout` | int | 300 | Tracking timeout in seconds |
-| `trackLogs` | bool | false | Enable real-time log streaming |
+| `trackLogs` | bool | false | Print logs from tracked resources during deployment |
+| `trackLogsInterval` | duration | `10s` | Interval between log output updates for `trackLogs` or `trackFailedLogs` (e.g. `1s`; minimum `1s`); overrides the default, but an explicitly supplied `--track-logs-interval` takes precedence |
+| `trackLogsUntilReady` | bool | false | With `trackLogs: true`, stop routine pod logs once each pod first becomes ready; readiness and failure tracking continue. Job logs are unaffected |
+| `trackFailedLogs` | bool | false | Print collected logs only for pods that fail during deployment; overridden by `trackLogs` |
 | `trackKinds` | list | | Whitelist of resource kinds to track |
 | `skipKinds` | list | | Blacklist of resource kinds to skip |
 | `trackResources` | list | | Specific resources to track (objects with `kind`, `name`, `namespace`) |
 | `kubedogQPS` | float | | QPS for kubedog kubernetes client |
 | `kubedogBurst` | int | | Burst for kubedog kubernetes client |
+| `trackFailOnError` | bool | false | Exit with an error when kubedog tracking fails. When set, it takes precedence over `--track-fail-on-error`, so `false` on a release keeps tracking failures non-fatal even with the flag |
+| `helmStuckGrace` | int | 0 | Seconds to wait after every tracked resource has converged while the helm process is still running, before helmfile sends SIGINT to helm (works around Helm v4 hook waits that never return). `0` disables it. A value greater than 0 takes precedence over `--helm-stuck-grace` and `helmDefaults.helmStuckGrace`. The release secret may be left in a pending state that needs manual cleanup |
 
 ### Hook kubectlApply
 
@@ -527,3 +587,30 @@ releases:
   values:
   - labels: {{ include "myapp.labels" . | toYaml | nindent 4 }}
 ```
+
+### LLM Configuration (doctor)
+
+The optional top-level `llm` block configures the OpenAI-compatible LLM endpoint
+used by `helmfile doctor` for AI-assisted diff analysis. When absent, doctor
+degrades to plain `helmfile diff`.
+
+```yaml
+llm:
+  # baseURL is optional. Defaults to https://api.openai.com/v1.
+  # Set this when using a gateway (One-API, LiteLLM, etc.) or non-OpenAI provider.
+  baseURL: https://one-api.internal/v1
+
+  # apiKey is required. Use template expressions to pull from env:
+  apiKey: {{ env "HELMFILE_LLM_API_KEY" }}
+
+  # model is required (e.g. "gpt-4o", "claude-3-5-sonnet" via gateway, "deepseek-chat").
+  model: gpt-4o
+
+  # Optional: per-request timeout (default: 60s).
+  timeout: 90s
+
+  # Optional: max completion tokens (default: 4096).
+  maxTokens: 8192
+```
+
+Configuration precedence: environment variables (`HELMFILE_LLM_*`) < this `llm:` block < CLI flags (`--llm-*`). See [CLI Reference > doctor](cli.md#doctor) for the full documentation including secret redaction, exit codes, and backend compatibility.

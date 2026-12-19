@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,14 +33,17 @@ import (
 	"go.uber.org/zap"
 	helmchart "helm.sh/helm/v3/pkg/chart"
 	cliv3 "helm.sh/helm/v3/pkg/cli"
+	"helm.sh/helm/v3/pkg/strvals"
 	cliv4 "helm.sh/helm/v4/pkg/cli"
 
+	"github.com/helmfile/helmfile/pkg/agent/llm"
 	"github.com/helmfile/helmfile/pkg/argparser"
 	"github.com/helmfile/helmfile/pkg/environment"
 	"github.com/helmfile/helmfile/pkg/envvar"
 	"github.com/helmfile/helmfile/pkg/event"
 	"github.com/helmfile/helmfile/pkg/filesystem"
 	"github.com/helmfile/helmfile/pkg/helmexec"
+	"github.com/helmfile/helmfile/pkg/kubedog"
 	"github.com/helmfile/helmfile/pkg/maputil"
 	"github.com/helmfile/helmfile/pkg/remote"
 	"github.com/helmfile/helmfile/pkg/tmpl"
@@ -83,6 +88,12 @@ type ReleaseSetSpec struct {
 	Releases            []ReleaseSpec     `yaml:"releases,omitempty"`
 	OrginReleases       []ReleaseSpec     `yaml:"-"`
 	Selectors           []string          `yaml:"-"`
+
+	// LLM is the optional OpenAI-compatible configuration used by AI-assisted
+	// subcommands such as `helmfile doctor`. When absent (the default),
+	// those commands degrade to their non-AI equivalents (e.g. plain `diff`).
+	// This field is read at app layer; the state layer treats it as inert.
+	LLM llm.Config `yaml:"llm,omitempty"`
 
 	// Capabilities.APIVersions
 	ApiVersions []string `yaml:"apiVersions,omitempty"`
@@ -136,6 +147,20 @@ type HelmState struct {
 	basePath string
 	FilePath string
 
+	// traceCtx parents per-release spans; set via SetTraceContext (see span.go).
+	traceCtx gocontext.Context
+
+	// cancelCtx is canceled with the app on SIGINT/SIGTERM. Kubedog tracking
+	// and its buffered helm subprocesses derive from it so Ctrl+C reaches them
+	// (see issue #2770). Set via SetCancelContext; nil falls back to Background.
+	cancelCtx gocontext.Context
+
+	// rootDir is the absolute directory of the top-level helmfile. Set once
+	// by the loader and inherited unchanged by nested states. Used as the
+	// anchor for the "dir" auto-label applied to releases during selector
+	// matching. Set via SetRootDir.
+	rootDir string
+
 	ReleaseSetSpec `yaml:",inline"`
 
 	logger  *zap.SugaredLogger
@@ -144,7 +169,21 @@ type HelmState struct {
 
 	valsRuntime vals.Evaluator
 
+	// valsExcludeSecretRuntime is a vals evaluator created with vals'
+	// ExcludeSecret option: `secretref+...` entries stay unresolved so that
+	// secret values never reach temporary values files (used while diffing
+	// without --show-secrets). See https://github.com/helmfile/helmfile/issues/2738
+	valsExcludeSecretRuntime vals.Evaluator
+
 	kubeconfig string
+
+	// chartifyTempDirs tracks temporary directories created by chartify during
+	// chart preparation. These directories contain the chartified charts and must
+	// survive until all helm operations complete, after which they are cleaned up
+	// via CleanupChartifyTempDirs. It is a pointer so that copying HelmState
+	// (which happens in several places) does not copy the embedded mutex.
+	// See issue #1799.
+	chartifyTempDirs *chartifyTempDirTracker
 
 	// RenderedValues is the helmfile-wide values that is `.Values`
 	// which is accessible from within the whole helmfile go template.
@@ -152,8 +191,23 @@ type HelmState struct {
 	RenderedValues map[string]any
 }
 
+// chartifyTempDirTracker holds the set of chartify output directories to be
+// cleaned up after helm operations complete. The mutex guards concurrent access
+// from chart-preparation workers. See issue #1799.
+type chartifyTempDirTracker struct {
+	mu   sync.Mutex
+	dirs []string
+}
+
 func (st *HelmState) SetKubeconfig(kubeconfig string) {
 	st.kubeconfig = kubeconfig
+}
+
+// SetRootDir sets the absolute directory of the top-level helmfile. Used by
+// the app loader to anchor the "dir" auto-label so it stays stable across
+// nested states.
+func (st *HelmState) SetRootDir(rootDir string) {
+	st.rootDir = rootDir
 }
 
 // SubHelmfileSpec defines the subhelmfile path and options
@@ -164,6 +218,14 @@ type SubHelmfileSpec struct {
 	Selectors []string `yaml:"selectors,omitempty"`
 	//do the sub helmfiles inherits from parent selectors
 	SelectorsInherited bool `yaml:"selectorsInherited,omitempty"`
+
+	// Inherits is the list of parent-helmfile config categories this
+	// sub-helmfile inherits. Allowed values are listed in AllowedInherits
+	// (repositories, helmDefaults, commonLabels, apiVersions, kubeVersion,
+	// templates, environments). Child values win; parent fills gaps. See
+	// MergeInherited. Empty (the default) preserves the historical behavior
+	// where sub-helmfiles are independent.
+	Inherits []string `yaml:"inherits,omitempty"`
 
 	Environment SubhelmfileEnvironmentSpec
 }
@@ -180,8 +242,12 @@ type HelmSpec struct {
 	Args        []string `yaml:"args,omitempty"`
 	DiffArgs    []string `yaml:"diffArgs,omitempty"`
 	SyncArgs    []string `yaml:"syncArgs,omitempty"`
-	Verify      bool     `yaml:"verify"`
-	Keyring     string   `yaml:"keyring,omitempty"`
+	// TemplateArgs are extra args appended to the helm template / helm diff rendering
+	// (e.g. "--dry-run=server" to enable the helm lookup function). Overridden by the
+	// --template-args CLI flag on a per-invocation basis.
+	TemplateArgs []string `yaml:"templateArgs,omitempty"`
+	Verify       bool     `yaml:"verify"`
+	Keyring      string   `yaml:"keyring,omitempty"`
 	// EnableDNS, when set to true, enable DNS lookups when rendering templates
 	EnableDNS bool `yaml:"enableDNS"`
 	// Propagate '--skip-schema-validation' to helmv3 template and helm install
@@ -203,6 +269,9 @@ type HelmSpec struct {
 	Force bool `yaml:"force"`
 	// Atomic, when set to true, restore previous state in case of a failed install/upgrade attempt
 	Atomic bool `yaml:"atomic"`
+	// RollbackOnFailure, when set to true, restores previous state on a failed install/upgrade via the
+	// Helm 4 --rollback-on-failure flag (the successor to the deprecated --atomic flag). Requires Helm 4 or greater.
+	RollbackOnFailure bool `yaml:"rollbackOnFailure"`
 	// CleanupOnFail, when set to true, the --cleanup-on-fail helm flag is passed to the upgrade command
 	CleanupOnFail bool `yaml:"cleanupOnFail,omitempty"`
 	// ForceConflicts, when set to true, force server-side apply changes against conflicts (Helm 4 only)
@@ -220,6 +289,16 @@ type HelmSpec struct {
 	SkipDeps bool `yaml:"skipDeps"`
 	// SkipRefresh disables running `helm dependency up`
 	SkipRefresh bool `yaml:"skipRefresh"`
+	// ResolveOCIVersions, when set (default true), resolves an OCI chart's semver
+	// constraint version (e.g. "~1", "^2.0.0", "*") to a concrete registry tag
+	// before helmfile derives the on-disk cache path. This makes the shared chart
+	// cache under $XDG_CACHE_HOME/helmfile content-addressable by resolved version
+	// so that a newer tag matching the same constraint is picked up on the next
+	// invocation instead of returning a stale, previously-resolved version. Set
+	// to false to preserve the pre-fix behavior of caching under the raw
+	// constraint string. Exact-version releases (no constraint characters in
+	// `version:`) are unaffected. Ignored for non-OCI releases.
+	ResolveOCIVersions *bool `yaml:"resolveOCIVersions,omitempty"`
 	// on helm upgrade/diff, reuse values currently set in the release and merge them with the ones defined within helmfile
 	ReuseValues bool `yaml:"reuseValues"`
 	// Propagate '--post-renderer' to helmv3 template and helm install
@@ -250,8 +329,14 @@ type HelmSpec struct {
 	SyncReleaseLabels *bool `yaml:"syncReleaseLabels,omitempty"`
 	// TakeOwnership is true if the helmfile should take ownership of the release
 	TakeOwnership *bool `yaml:"takeOwnership,omitempty"`
+	// ServerSide controls the helm 4 --server-side flag for upgrade. Must be "true", "false", or "auto".
+	ServerSide *string `yaml:"serverSide,omitempty"`
 	// TrackMode specifies whether to use 'helm' or 'kubedog' for tracking resources
 	TrackMode string `yaml:"trackMode,omitempty"`
+	// HelmStuckGrace, when > 0, enables the helmfile-side safety-valve
+	// helm-killer for releases using --track-mode kubedog. See
+	// ReleaseSpec.HelmStuckGrace for semantics.
+	HelmStuckGrace int `yaml:"helmStuckGrace,omitempty"`
 }
 
 // RepositorySpec that defines values for a helm repo
@@ -321,6 +406,9 @@ type ReleaseSpec struct {
 	UpdateStrategy string `yaml:"updateStrategy,omitempty"`
 	// Atomic, when set to true, restore previous state in case of a failed install/upgrade attempt
 	Atomic *bool `yaml:"atomic,omitempty"`
+	// RollbackOnFailure, when set to true, restores previous state on a failed install/upgrade via the
+	// Helm 4 --rollback-on-failure flag (the successor to the deprecated --atomic flag). Requires Helm 4 or greater.
+	RollbackOnFailure *bool `yaml:"rollbackOnFailure,omitempty"`
 	// CleanupOnFail, when set to true, the --cleanup-on-fail helm flag is passed to the upgrade command
 	CleanupOnFail *bool `yaml:"cleanupOnFail,omitempty"`
 	// ForceConflicts, when set to true, force server-side apply changes against conflicts (Helm 4 only)
@@ -359,6 +447,9 @@ type ReleaseSpec struct {
 
 	// Needs is the [KUBECONTEXT/][NS/]NAME representations of releases that this release depends on.
 	Needs []string `yaml:"needs,omitempty"`
+	// ContinueOnError, when set to true, allows helmfile to keep processing independent releases after this release fails.
+	// The default behavior remains fail-fast when the field is absent or false.
+	ContinueOnError *bool `yaml:"continueOnError,omitempty"`
 
 	// Hooks is a list of extension points paired with operations, that are executed in specific points of the lifecycle of releases defined in helmfile
 	Hooks []event.Hook `yaml:"hooks,omitempty"`
@@ -406,6 +497,7 @@ type ReleaseSpec struct {
 	VerifyTemplate    *string `yaml:"verifyTemplate,omitempty"`
 	WaitTemplate      *string `yaml:"waitTemplate,omitempty"`
 	InstalledTemplate *string `yaml:"installedTemplate,omitempty"`
+	ConditionTemplate *string `yaml:"conditionTemplate,omitempty"`
 
 	// These settings requires helm-x integration to work
 	Dependencies          []Dependency `yaml:"dependencies,omitempty"`
@@ -445,6 +537,10 @@ type ReleaseSpec struct {
 	// SkipRefresh disables running `helm dependency up`
 	SkipRefresh *bool `yaml:"skipRefresh,omitempty"`
 
+	// ResolveOCIVersions overrides helmDefaults.resolveOCIVersions for this release.
+	// See HelmSpec.ResolveOCIVersions for details.
+	ResolveOCIVersions *bool `yaml:"resolveOCIVersions,omitempty"`
+
 	// Propagate '--post-renderer' to helmv3 template and helm install
 	PostRenderer *string `yaml:"postRenderer,omitempty"`
 
@@ -477,12 +573,29 @@ type ReleaseSpec struct {
 	SyncReleaseLabels *bool `yaml:"syncReleaseLabels,omitempty"`
 	// TakeOwnership is true if release should take ownership of resources
 	TakeOwnership *bool `yaml:"takeOwnership,omitempty"`
+	// ServerSide controls the helm 4 --server-side flag for this release. Must be "true", "false", or "auto".
+	ServerSide *string `yaml:"serverSide,omitempty"`
 	// TrackMode specifies whether to use 'helm' or 'kubedog' for tracking resources
 	TrackMode string `yaml:"trackMode,omitempty"`
 	// TrackTimeout specifies timeout for kubedog tracking (in seconds)
 	TrackTimeout *int `yaml:"trackTimeout,omitempty"`
 	// TrackLogs enables log streaming with kubedog
 	TrackLogs *bool `yaml:"trackLogs,omitempty"`
+	// TrackLogsInterval specifies how often captured logs are printed. The minimum is 1s.
+	TrackLogsInterval *time.Duration `yaml:"trackLogsInterval,omitempty"`
+	// TrackLogsUntilReady stops pod log streaming when each pod becomes ready. Requires TrackLogs.
+	TrackLogsUntilReady *bool `yaml:"trackLogsUntilReady,omitempty"`
+	// TrackFailedLogs streams logs only for pods that enter a failed state
+	// (CrashLoopBackOff, Error, etc.). Pods that succeed produce no output.
+	// Has no effect when TrackLogs is true (TrackLogs wins).
+	TrackFailedLogs *bool `yaml:"trackFailedLogs,omitempty"`
+	// HelmStuckGrace, when > 0, enables the safety-valve helm-killer for
+	// kubedog tracking: if the cluster confirms every tracked resource has
+	// converged but the helm subprocess is still running, helmfile waits
+	// this many seconds before sending SIGINT to helm. Targets the helm v4
+	// hook waiter wedge that --track-timeout would otherwise resolve only
+	// after hours. Zero (or absent) disables the killer.
+	HelmStuckGrace *int `yaml:"helmStuckGrace,omitempty"`
 	// TrackKinds is a whitelist of resource kinds to track
 	TrackKinds []string `yaml:"trackKinds,omitempty"`
 	// SkipKinds is a blacklist of resource kinds to skip tracking
@@ -576,10 +689,10 @@ type Release struct {
 
 // SetValue are the key values to set on a helm release
 type SetValue struct {
-	Name   string   `yaml:"name,omitempty"`
-	Value  string   `yaml:"value,omitempty"`
-	File   string   `yaml:"file,omitempty"`
-	Values []string `yaml:"values,omitempty"`
+	Name   string `yaml:"name,omitempty"`
+	Value  string `yaml:"value,omitempty"`
+	File   string `yaml:"file,omitempty"`
+	Values []any  `yaml:"values,omitempty"`
 }
 
 // AffectedReleases hold the list of released that where updated, deleted, or in error
@@ -670,7 +783,7 @@ func (st *HelmState) reformat(spec *ReleaseSpec) []string {
 		// This is intentionally `kubecontext != "" || ns != ""`, but "ns != ""
 		// To avoid conflating kubecontext=,namespace=foo,name=bar and kubecontext=foo,namespace=,name=bar
 		// as they are both `foo/bar`, we explicitly differentiate each with `foo//bar` and `foo/bar`.
-		// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is depedent on
+		// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is dependent on
 		// the user's kubeconfig.
 		if kubecontext != "" || ns != "" {
 			componentsAfterOverride = append(componentsAfterOverride, ns)
@@ -702,11 +815,35 @@ type RepoUpdater interface {
 	RegistryLogin(name, username, password, caFile, certFile, keyFile string, skipTLSVerify bool) error
 }
 
-func (st *HelmState) SyncRepos(helm RepoUpdater, shouldSkip map[string]bool) ([]string, error) {
+// SyncOption configures SyncRepos behavior.
+type SyncOption func(*syncConfig)
+
+type syncConfig struct {
+	ociOnly bool
+}
+
+// WithOCIOnly limits repo processing to OCI registries (helm registry login),
+// skipping classic repo add/update. This allows callers that skip classic repos
+// to still authenticate with OCI registries before chart pulls (issue #1847).
+func WithOCIOnly() SyncOption {
+	return func(c *syncConfig) {
+		c.ociOnly = true
+	}
+}
+
+func (st *HelmState) SyncRepos(helm RepoUpdater, shouldSkip map[string]bool, opts ...SyncOption) ([]string, error) {
+	cfg := syncConfig{}
+	for _, o := range opts {
+		o(&cfg)
+	}
+
 	var updated []string
 
 	for _, repo := range st.Repositories {
 		if shouldSkip[repo.Name] {
+			continue
+		}
+		if cfg.ociOnly && !repo.OCI {
 			continue
 		}
 		username, password := gatherUsernamePassword(repo.Name, repo.Username, repo.Password)
@@ -808,7 +945,7 @@ func (st *HelmState) prepareSyncReleases(helm helmexec.Interface, additionalValu
 		concurrency,
 		numReleases,
 		func() {
-			for i := 0; i < numReleases; i++ {
+			for i := range numReleases {
 				jobs <- releases[i]
 			}
 			close(jobs)
@@ -889,7 +1026,23 @@ func (st *HelmState) prepareSyncReleases(helm helmexec.Interface, additionalValu
 	return res, errs
 }
 
-func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helmexec.Interface, release ReleaseSpec) (bool, error) {
+// isReleaseInstalled reports whether the release exists in the cluster, and
+// whether it is in the "deployed" state. apply uses the second value to force
+// an upgrade for releases that exist but never reached "deployed" (e.g.
+// failed or pending), so that an unchanged helm-diff does not silently skip
+// them. The `helm status` existence-check path cannot distinguish states, so
+// it conservatively reports deployed=true to preserve its historical
+// skip-on-no-change behavior.
+func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helmexec.Interface, release ReleaseSpec) (bool, bool, error) {
+	installed, deployed, _, err := st.releaseInstallState(context, helm, release)
+	return installed, deployed, err
+}
+
+// releaseInstallState reports whether the release exists, whether it is in the
+// "deployed" status, and the chart of its latest revision ("<name>-<version>").
+// The chart is empty when the release is not found or when existence is
+// checked with `helm status`.
+func (st *HelmState) releaseInstallState(context helmexec.HelmContext, helm helmexec.Interface, release ReleaseSpec) (bool, bool, string, error) {
 	if os.Getenv(envvar.UseHelmStatusToCheckReleaseExistence) != "" {
 		st.logger.Debugf("Checking release existence using `helm status` for release %s", release.Name)
 
@@ -899,16 +1052,47 @@ func (st *HelmState) isReleaseInstalled(context helmexec.HelmContext, helm helme
 		}
 		err := helm.ReleaseStatus(context, release.Name, flags...)
 		if err != nil && strings.Contains(err.Error(), "Error: release: not found") {
-			return false, nil
+			return false, false, "", nil
 		}
-		return true, err
+		return true, true, "", err
 	}
 
 	out, err := st.listReleases(context, helm, &release)
 	if err != nil {
-		return false, err
+		return false, false, "", err
 	}
-	return out != "", nil
+	if out.Status == "" {
+		return false, false, "", nil
+	}
+	return true, out.Status == "deployed", out.Chart, nil
+}
+
+// DetectReleasesToBeDeletedForDiffSummary is like DetectReleasesToBeDeletedForSync,
+// but it checks every release even when one check fails, returns one
+// ReleaseError per failed check, and records what it finds in summary.
+func (st *HelmState) DetectReleasesToBeDeletedForDiffSummary(helm helmexec.Interface, releases []ReleaseSpec, summary *DiffSummary) ([]ReleaseSpec, []error) {
+	deleted := []ReleaseSpec{}
+	var errs []error
+	for i := range releases {
+		release := releases[i]
+		if release.Desired() {
+			continue
+		}
+
+		installed, _, chart, err := st.releaseInstallState(st.createHelmContext(&release, 0), helm, release)
+		if err != nil {
+			relErr := newReleaseFailedError(&release, err)
+			summary.recordError(&release, relErr)
+			errs = append(errs, relErr)
+			continue
+		}
+		summary.recordInstallState(&release, installed, chart)
+		if installed {
+			summary.recordToBeDeleted(&release)
+			deleted = append(deleted, release)
+		}
+	}
+	return deleted, errs
 }
 
 func (st *HelmState) DetectReleasesToBeDeletedForSync(helm helmexec.Interface, releases []ReleaseSpec) ([]ReleaseSpec, error) {
@@ -925,7 +1109,7 @@ func (st *HelmState) DetectReleasesToBeDeletedForSync(helm helmexec.Interface, r
 			}
 			checked[id] = true
 
-			installed, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
+			installed, _, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
 			if err != nil {
 				return nil, err
 			}
@@ -944,7 +1128,7 @@ func (st *HelmState) DetectReleasesToBeDeleted(helm helmexec.Interface, releases
 	for i := range releases {
 		release := releases[i]
 
-		installed, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
+		installed, _, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
 		if err != nil {
 			return nil, err
 		} else if installed {
@@ -973,11 +1157,18 @@ type SyncOpts struct {
 	SyncArgs             string
 	HideNotes            bool
 	TakeOwnership        bool
+	ServerSide           string
 	TrackMode            string
 	TrackTimeout         int
 	TrackLogs            bool
+	TrackLogsUntilReady  bool
+	TrackFailedLogs      bool
+	TrackLogsInterval    time.Duration
+	HelmStuckGrace       int
 	TrackFailOnError     bool
 	Description          string
+	Color                bool
+	NoColor              bool
 }
 
 type SyncOpt interface{ Apply(*SyncOpts) }
@@ -1006,7 +1197,7 @@ func ReleaseToID(r *ReleaseSpec) string {
 			// Before https://github.com/roboll/helmfile/pull/1823 they were both `foo/bar` which turned out to break `needs` in many ways.
 			//
 			// We now explicitly differentiate each with `foo//bar` and `foo/bar`.
-			// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is depedent on
+			// Note that `foo//bar` is not always a equivalent to `foo/default/bar` as the default namespace is dependent on
 			// the user's kubeconfig.
 			// That's why we use `foo//bar` even if it looked unintuitive.
 			id += "/"
@@ -1052,7 +1243,7 @@ func (st *HelmState) DeleteReleasesForSync(affectedReleases *AffectedReleases, h
 		workerLimit,
 		len(releases),
 		func() {
-			for i := 0; i < len(releases); i++ {
+			for i := range releases {
 				jobQueue <- &releases[i]
 			}
 			close(jobQueue)
@@ -1060,9 +1251,12 @@ func (st *HelmState) DeleteReleasesForSync(affectedReleases *AffectedReleases, h
 		func(workerIndex int) {
 			for release := range jobQueue {
 				var relErr *ReleaseError
+				itemStart := time.Now()
+				relCtx, relSpan := st.startReleaseSpan("delete", release)
 				context := st.createHelmContext(release, workerIndex)
+				context.Ctx = relCtx
 
-				if _, err := st.triggerPresyncEvent(release, "sync"); err != nil {
+				if _, err := st.triggerPresyncEvent(release, "sync", relCtx); err != nil {
 					relErr = newReleaseFailedError(release, err)
 				} else {
 					var args []string
@@ -1075,14 +1269,14 @@ func (st *HelmState) DeleteReleasesForSync(affectedReleases *AffectedReleases, h
 
 					m.Lock()
 					start := time.Now()
-					if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync"); err != nil {
-						affectedReleases.DeleteFailed = append(affectedReleases.Failed, release)
+					if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync", context.Ctx); err != nil {
+						affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
 						relErr = newReleaseFailedError(release, err)
 					} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {
-						affectedReleases.DeleteFailed = append(affectedReleases.Failed, release)
+						affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
 						relErr = newReleaseFailedError(release, err)
-					} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync"); err != nil {
-						affectedReleases.DeleteFailed = append(affectedReleases.Failed, release)
+					} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync", context.Ctx); err != nil {
+						affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
 						relErr = newReleaseFailedError(release, err)
 					} else {
 						affectedReleases.Deleted = append(affectedReleases.Deleted, release)
@@ -1091,13 +1285,15 @@ func (st *HelmState) DeleteReleasesForSync(affectedReleases *AffectedReleases, h
 					m.Unlock()
 				}
 
-				if _, err := st.triggerPostsyncEvent(release, relErr, "sync"); err != nil {
+				if _, err := st.triggerPostsyncEvent(release, relErr, "sync", relCtx); err != nil {
 					st.logger.Warnf("warn: %v\n", err)
 				}
 
-				if _, err := st.TriggerCleanupEvent(release, "sync"); err != nil {
+				if _, err := st.TriggerCleanupEvent(release, "sync", relCtx); err != nil {
 					st.logger.Warnf("warn: %v\n", err)
 				}
+
+				endReleaseSpan(relSpan, "delete", release, itemStart, releaseErrAsError(relErr))
 
 				if relErr == nil {
 					results <- syncResult{}
@@ -1158,7 +1354,7 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 		workerLimit,
 		len(preps),
 		func() {
-			for i := 0; i < len(preps); i++ {
+			for i := range preps {
 				jobQueue <- &preps[i]
 			}
 			close(jobQueue)
@@ -1174,56 +1370,77 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 					chart = normalizeChart(st.basePath, chart)
 				}
 				var relErr *ReleaseError
+				relCtx, relSpan := st.startReleaseSpan("sync", release)
 				context := st.createHelmContext(release, workerIndex)
+				context.Ctx = relCtx
 
 				start := time.Now()
-				if _, err := st.triggerPresyncEvent(release, "sync"); err != nil {
+				if _, err := st.triggerPresyncEvent(release, "sync", relCtx); err != nil {
 					relErr = newReleaseFailedError(release, err)
 				} else if !release.Desired() {
-					installed, err := st.isReleaseInstalled(context, helm, *release)
-					if err != nil {
-						relErr = newReleaseFailedError(release, err)
-					} else if installed {
-						var args []string
-						deletionFlags := st.appendConnectionFlags(args, release)
-						m.Lock()
-						if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync"); err != nil {
-							affectedReleases.Failed = append(affectedReleases.Failed, release)
-							relErr = newReleaseFailedError(release, err)
-						} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {
-							affectedReleases.Failed = append(affectedReleases.Failed, release)
-							relErr = newReleaseFailedError(release, err)
-						} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync"); err != nil {
-							affectedReleases.Failed = append(affectedReleases.Failed, release)
-							relErr = newReleaseFailedError(release, err)
-						} else {
-							affectedReleases.Deleted = append(affectedReleases.Deleted, release)
-						}
-						m.Unlock()
-					}
+					relErr = st.syncUninstallRelease(affectedReleases, helm, context, release, m)
 				} else if release.UpdateStrategy == UpdateStrategyReinstallIfForbidden {
 					relErr = st.performSyncOrReinstallOfRelease(affectedReleases, helm, context, release, chart, m, flags...)
 					if relErr == nil {
-						relErr = st.trackReleaseIfEnabled(gocontext.Background(), release, helm, opts)
+						relErr = st.trackReleaseIfEnabled(st.releaseCancelContext(), release, helm, opts)
 					}
 				} else {
-					if err := helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...); err != nil {
+					trackHandle, trackStarted := st.startBackgroundKubedogTracking(st.releaseCancelContext(), release, helm, opts)
+					// trackHandle.Helm is a logger-scoped helm clone that
+					// captures output to an in-memory buffer while tracking is
+					// active. When tracking isn't running it's the original
+					// helm — either path is safe to call directly.
+					releaseHelm := trackHandle.Helm
+					helmErr := st.withChartOperationLock(release, chart, func() error {
+						return releaseHelm.SyncRelease(context, release.Name, chart, release.Namespace, flags...)
+					})
+					if helmErr != nil && trackStarted && trackHandle.WasHelmKilled() {
+						// The kubedog safety valve sent SIGINT to helm because
+						// the cluster confirmed convergence while helm was
+						// wedged on its hook waiter. Treat the resulting helm
+						// error as success and proceed via the post-helm-done
+						// path.
+						helmErr = nil
+					}
+					if helmErr != nil {
+						if trackStarted {
+							trackHandle.Cancel()
+							_ = trackHandle.Wait()
+						} else {
+							trackHandle.FlushBufferedHelmOutput()
+						}
 						m.Lock()
 						affectedReleases.Failed = append(affectedReleases.Failed, release)
 						m.Unlock()
-						relErr = newReleaseFailedError(release, err)
+						relErr = newReleaseFailedError(release, helmErr)
 					} else {
+						if trackStarted {
+							trackHandle.NotifyHelmDone()
+						}
 						m.Lock()
 						affectedReleases.Upgraded = append(affectedReleases.Upgraded, release)
 						m.Unlock()
-						installedVersion, err := st.getDeployedVersion(context, helm, release)
-						if err != nil { // err is not really impacting so just log it
-							st.logger.Debugf("getting deployed release version failed: %v", err)
-						} else {
-							release.installedVersion = installedVersion
+						// Skip the deployed-version probe when helm was killed
+						// by the safety valve — releaseHelm's context is now
+						// canceled so the probe would just fail noisily, and
+						// the release secret is likely in pending-install
+						// state anyway.
+						if !(trackStarted && trackHandle.WasHelmKilled()) {
+							installedVersion, err := st.getDeployedVersion(context, releaseHelm, release)
+							if err != nil { // err is not really impacting so just log it
+								st.logger.Debugf("getting deployed release version failed: %v", err)
+							} else {
+								release.installedVersion = installedVersion
+							}
 						}
 
-						if trackErr := st.trackReleaseIfEnabled(gocontext.Background(), release, helm, opts); trackErr != nil {
+						var trackErr *ReleaseError
+						if trackStarted {
+							trackErr = trackHandle.Wait()
+						} else {
+							trackErr = st.trackReleaseIfEnabled(st.releaseCancelContext(), release, helm, opts)
+						}
+						if trackErr != nil {
 							m.Lock()
 							affectedReleases.Failed = append(affectedReleases.Failed, release)
 							m.Unlock()
@@ -1232,7 +1449,7 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 					}
 				}
 
-				if _, err := st.triggerPostsyncEvent(release, relErr, "sync"); err != nil {
+				if _, err := st.triggerPostsyncEvent(release, relErr, "sync", relCtx); err != nil {
 					if relErr == nil {
 						relErr = newReleaseFailedError(release, err)
 					} else {
@@ -1240,7 +1457,7 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 					}
 				}
 
-				if _, err := st.TriggerCleanupEvent(release, "sync"); err != nil {
+				if _, err := st.TriggerCleanupEvent(release, "sync", relCtx); err != nil {
 					if relErr == nil {
 						relErr = newReleaseFailedError(release, err)
 					} else {
@@ -1248,6 +1465,8 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 					}
 				}
 				release.duration = time.Since(start)
+
+				endReleaseSpan(relSpan, "sync", release, start, releaseErrAsError(relErr))
 
 				if relErr == nil {
 					results <- syncResult{}
@@ -1274,8 +1493,36 @@ func (st *HelmState) SyncReleases(affectedReleases *AffectedReleases, helm helme
 	return nil
 }
 
+func (st *HelmState) syncUninstallRelease(affectedReleases *AffectedReleases, helm helmexec.Interface, context helmexec.HelmContext, release *ReleaseSpec, m *sync.Mutex) *ReleaseError {
+	var relErr *ReleaseError
+	installed, _, err := st.isReleaseInstalled(context, helm, *release)
+	if err != nil {
+		relErr = newReleaseFailedError(release, err)
+	} else if installed {
+		var args []string
+		deletionFlags := st.appendConnectionFlags(args, release)
+		m.Lock()
+		if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync", context.Ctx); err != nil {
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
+			relErr = newReleaseFailedError(release, err)
+		} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
+			relErr = newReleaseFailedError(release, err)
+		} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync", context.Ctx); err != nil {
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, release)
+			relErr = newReleaseFailedError(release, err)
+		} else {
+			affectedReleases.Deleted = append(affectedReleases.Deleted, release)
+		}
+		m.Unlock()
+	}
+	return relErr
+}
+
 func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedReleases, helm helmexec.Interface, context helmexec.HelmContext, release *ReleaseSpec, chart string, m *sync.Mutex, flags ...string) *ReleaseError {
-	if err := helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...); err != nil {
+	if err := st.withChartOperationLock(release, chart, func() error {
+		return helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...)
+	}); err != nil {
 		st.logger.Debugf("update strategy - sync failed: %s", err.Error())
 		// Only fail if a different error than forbidden updates
 		if !strings.Contains(err.Error(), "Forbidden: updates") {
@@ -1300,7 +1547,7 @@ func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedR
 	}
 
 	st.logger.Infof("Failed to sync due to forbidden updates, attempting to reinstall %q allowed by update strategy", release.Name)
-	installed, err := st.isReleaseInstalled(context, helm, *release)
+	installed, _, err := st.isReleaseInstalled(context, helm, *release)
 	if err != nil {
 		return newReleaseFailedError(release, err)
 	}
@@ -1314,19 +1561,21 @@ func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedR
 		args = st.appendDeleteWaitFlags(args, release)
 		deletionFlags := st.appendConnectionFlags(args, release)
 		m.Lock()
-		if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync"); err != nil {
+		if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync", context.Ctx); err != nil {
 			affectedReleases.Failed = append(affectedReleases.Failed, release)
 			return newReleaseFailedError(release, err)
 		} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {
 			affectedReleases.Failed = append(affectedReleases.Failed, release)
 			return newReleaseFailedError(release, err)
-		} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync"); err != nil {
+		} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync", context.Ctx); err != nil {
 			affectedReleases.Failed = append(affectedReleases.Failed, release)
 			return newReleaseFailedError(release, err)
 		}
 		m.Unlock()
 	}
-	if err := helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...); err != nil {
+	if err := st.withChartOperationLock(release, chart, func() error {
+		return helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...)
+	}); err != nil {
 		m.Lock()
 		affectedReleases.Failed = append(affectedReleases.Failed, release)
 		m.Unlock()
@@ -1345,23 +1594,45 @@ func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedR
 	return nil
 }
 
-func (st *HelmState) listReleases(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (string, error) {
+func (st *HelmState) listReleases(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (helmexec.HelmReleaseOutput, error) {
 	flags := st.kubeConnectionFlags(release)
 	if release.Namespace != "" {
 		flags = append(flags, "--namespace", release.Namespace)
 	}
 	flags = append(flags, "--uninstalling")
 	flags = append(flags, "--deployed", "--failed", "--pending")
-	return helm.List(context, "^"+release.Name+"$", flags...)
+	flags = append(flags, "-o", "yaml")
+	// helm treats --filter as a regexp; quote the name so that release names
+	// containing regex metacharacters (e.g. ".") match exactly.
+	filter := "^" + regexp.QuoteMeta(release.Name) + "$"
+	return helm.List(context, filter, flags...)
+}
+
+// latestReleaseRevision returns the latest revision of the release. It prefers
+// `helm history <name> --max 1`, which only reads the records of this release,
+// over `helm list --filter`, which makes helm fetch and decode every release
+// record in the namespace. With many releases in a namespace and a concurrent
+// sync, running one such list per release puts a large, avoidable load on the
+// API server. Falls back to listReleases when the helm implementation does not
+// implement helmexec.ReleaseHistoryReader.
+func (st *HelmState) latestReleaseRevision(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (helmexec.HelmReleaseOutput, error) {
+	reader, ok := helm.(helmexec.ReleaseHistoryReader)
+	if !ok {
+		return st.listReleases(context, helm, release)
+	}
+	flags := st.kubeConnectionFlags(release)
+	if release.Namespace != "" {
+		flags = append(flags, "--namespace", release.Namespace)
+	}
+	return reader.LatestRevision(context, release.Name, flags...)
 }
 
 func (st *HelmState) getDeployedVersion(context helmexec.HelmContext, helm helmexec.Interface, release *ReleaseSpec) (string, error) {
 	//retrieve the version
-	if out, err := st.listReleases(context, helm, release); err == nil {
+	if out, err := st.latestReleaseRevision(context, helm, release); err == nil {
 		chartName := filepath.Base(release.Chart)
-		//the regexp without escapes : .*\s.*\s.*\s.*\schartName-(.*?)\s
-		pat := regexp.MustCompile(".*\\s.*\\s.*\\s.*\\s" + chartName + "-(.*?)\\s")
-		versions := pat.FindStringSubmatch(out)
+		pat := regexp.MustCompile(regexp.QuoteMeta(chartName) + "-(.*)")
+		versions := pat.FindStringSubmatch(out.Chart)
 		if len(versions) > 0 {
 			return versions[1], nil
 		} else {
@@ -1391,7 +1662,8 @@ func releasesNeedCharts(releases []ReleaseSpec) []ReleaseSpec {
 func filterReleasesForBuild(releases []ReleaseSpec) []ReleaseSpec {
 	var filteredReleases []ReleaseSpec
 	for _, r := range releases {
-		if len(r.JSONPatches) == 0 && len(r.StrategicMergePatches) == 0 && len(r.Transformers) == 0 {
+		if len(r.Dependencies) == 0 && r.ForceNamespace == "" &&
+			len(r.JSONPatches) == 0 && len(r.StrategicMergePatches) == 0 && len(r.Transformers) == 0 {
 			filteredReleases = append(filteredReleases, r)
 		}
 	}
@@ -1400,11 +1672,16 @@ func filterReleasesForBuild(releases []ReleaseSpec) []ReleaseSpec {
 
 type ChartPrepareOptions struct {
 	ForceDownload bool
-	SkipRepos     bool
-	SkipDeps      bool
-	SkipRefresh   bool
-	SkipResolve   bool
-	SkipCleanup   bool
+	// PrefetchSharedRemoteCharts forces a single materialized download for any remote chart
+	// (chart+version) used by more than one selected release, so those releases stop being
+	// serialized by withChartOperationLock during sync/diff. See issue #2741.
+	PrefetchSharedRemoteCharts bool
+	SkipRepos                  bool
+	SkipDeps                   bool
+	SkipRefresh                bool
+	AllowFailedReleases        bool
+	SkipResolve                bool
+	SkipCleanup                bool
 	// SkipSchemaValidation configures chartify to pass --skip-schema-validation to helm-template run by it.
 	SkipSchemaValidation bool
 	// Validate configures chartify to pass --validate to helm-template run by it.
@@ -1427,6 +1704,9 @@ type ChartPrepareOptions struct {
 	DeleteTimeout int
 	// HelmOCIPlainHTTP uses plain HTTP for OCI registries (required for local/insecure registries in Helm 4)
 	HelmOCIPlainHTTP bool
+	// TemplateArgs are extra args appended to the helm template run by chartify
+	// during chart preparation (e.g. "--dry-run=server" to enable the lookup() function).
+	TemplateArgs string
 }
 
 type chartPrepareResult struct {
@@ -1492,6 +1772,33 @@ func (st *HelmState) getNamedRWMutex(name string) *sync.RWMutex {
 	return actualMu.(*sync.RWMutex)
 }
 
+// withChartOperationLock serializes helm operations (upgrade, diff) per
+// chart+version for remote charts to prevent concurrent download races on
+// helm's repository cache (issue #768). When multiple releases use the same
+// remote chart, concurrent `helm upgrade`/`helm diff` calls race on helm's
+// internal cache file rename, causing "Access is denied" errors on Windows.
+//
+// For local charts or pre-fetched charts (release.ChartPath is set), no lock
+// is acquired because the chart is already available locally and helm won't
+// download it.
+//
+// Trade-off: the lock wraps the entire helm operation (download + template +
+// deploy), not just the download. Same-chart releases are fully serialized.
+// This is unavoidable without pre-fetching because helm downloads and deploys
+// atomically. Releases with different charts are unaffected and remain fully
+// parallel. If kubedog tracking is enabled, note that it starts before this
+// lock is acquired, so a release waiting on the lock may have its kubedog
+// watcher active before helm begins.
+func (st *HelmState) withChartOperationLock(release *ReleaseSpec, chart string, fn func() error) error {
+	if release.ChartPath != "" || isLocalChart(chart) {
+		return fn()
+	}
+	mu := st.getNamedRWMutex("helm-op:" + chart + ":" + release.Version)
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
+}
+
 type PrepareChartKey struct {
 	Namespace, Name, KubeContext string
 }
@@ -1519,13 +1826,13 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 	}
 
 	type ChartDependency struct {
-		Name       string                 `yaml:"name"`
-		Repository string                 `yaml:"repository"`
-		Data       map[string]interface{} `yaml:",inline"`
+		Name       string         `yaml:"name"`
+		Repository string         `yaml:"repository"`
+		Data       map[string]any `yaml:",inline"`
 	}
 	type ChartMeta struct {
-		Dependencies []ChartDependency      `yaml:"dependencies,omitempty"`
-		Data         map[string]interface{} `yaml:",inline"`
+		Dependencies []ChartDependency `yaml:"dependencies,omitempty"`
+		Data         map[string]any    `yaml:",inline"`
 	}
 
 	var chartMeta ChartMeta
@@ -1536,8 +1843,8 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 	modified := false
 	for i := range chartMeta.Dependencies {
 		dep := &chartMeta.Dependencies[i]
-		if strings.HasPrefix(dep.Repository, "file://") {
-			relPath := strings.TrimPrefix(dep.Repository, "file://")
+		if after, ok := strings.CutPrefix(dep.Repository, "file://"); ok {
+			relPath := after
 
 			if !filepath.IsAbs(relPath) {
 				absPath := filepath.Join(chartPath, relPath)
@@ -1628,7 +1935,7 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 				if v, ok := d.Data["enabled"].(bool); ok {
 					dep.Enabled = v
 				}
-				if v, ok := d.Data["tags"].([]interface{}); ok {
+				if v, ok := d.Data["tags"].([]any); ok {
 					tags := make([]string, 0, len(v))
 					for _, t := range v {
 						if s, ok := t.(string); ok {
@@ -1637,34 +1944,18 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 					}
 					dep.Tags = tags
 				}
-				if v, ok := d.Data["import-values"].([]interface{}); ok {
+				if v, ok := d.Data["import-values"].([]any); ok {
 					normalized, err := maputil.RecursivelyStringifyMapKey(v)
 					if err != nil {
 						st.logger.Warnf("Failed to normalize import-values for dependency %s: %v", d.Name, err)
 					} else {
-						dep.ImportValues = normalized.([]interface{})
+						dep.ImportValues = normalized.([]any)
 					}
 				}
 				req = append(req, dep)
 			}
 
-			// Mirror the rewritten file:// repository URLs onto matching lock entries.
-			// Without this, `helm dependency build` would resolve the lock's relative
-			// file:// paths against the (moved) chart directory and fail with
-			// "directory ... not found". Versions in the lock are left untouched.
-			// Match on Name + Alias to handle charts with duplicate dependency names
-			// distinguished by alias.
-			for _, ld := range lock.Dependencies {
-				if !strings.HasPrefix(ld.Repository, "file://") {
-					continue
-				}
-				for _, rd := range req {
-					if rd.Name == ld.Name && rd.Alias == ld.Alias && strings.HasPrefix(rd.Repository, "file://") {
-						ld.Repository = rd.Repository
-						break
-					}
-				}
-			}
+			rewriteLockedDependencyRepositories(lock.Dependencies, req)
 
 			// Normalize lock.Dependencies ImportValues to avoid json.Marshal failures
 			// when go-yaml v2 decodes nested maps as map[interface{}]interface{}.
@@ -1674,7 +1965,7 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 					if err != nil {
 						st.logger.Warnf("Failed to normalize import-values in Chart.lock for dependency %s: %v", ld.Name, err)
 					} else {
-						ld.ImportValues = normalized.([]interface{})
+						ld.ImportValues = normalized.([]any)
 					}
 				}
 			}
@@ -1706,6 +1997,25 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 	}
 
 	return tempDir, cleanup, nil
+}
+
+// rewriteLockedDependencyRepositories mirrors rewritten file:// repository URLs
+// onto matching lock entries. Without this, helm dependency build would resolve
+// relative paths against the moved chart directory and fail. Versions in the lock
+// are left untouched. Match on Name + Alias to distinguish dependencies with the
+// same name.
+func rewriteLockedDependencyRepositories(locked, requested []*helmchart.Dependency) {
+	for _, ld := range locked {
+		if !strings.HasPrefix(ld.Repository, "file://") {
+			continue
+		}
+		for _, rd := range requested {
+			if rd.Name == ld.Name && rd.Alias == ld.Alias && strings.HasPrefix(rd.Repository, "file://") {
+				ld.Repository = rd.Repository
+				break
+			}
+		}
+	}
 }
 
 // Otherwise, if a chart is not a helm chart, it will call "chartify" to turn it into a chart.
@@ -1754,8 +2064,10 @@ func (st *HelmState) processChartification(chartification *Chartify, release *Re
 	chartifyOpts.KubeVersion = st.getKubeVersion(release, opts.KubeVersion)
 	chartifyOpts.ApiVersions = st.getApiVersions(release)
 
+	// The --values files go after the release's own values files, as they do for helm,
+	// so that they override the release's values.
 	if opts.Values != nil {
-		chartifyOpts.ValuesFiles = append(opts.Values, chartifyOpts.ValuesFiles...)
+		chartifyOpts.ValuesFiles = append(chartifyOpts.ValuesFiles, opts.Values...)
 	}
 
 	// https://github.com/helmfile/helmfile/pull/867
@@ -1766,65 +2078,16 @@ func (st *HelmState) processChartification(chartification *Chartify, release *Re
 	}
 	chartifyOpts.SetFlags = append(chartifyOpts.SetFlags, flags...)
 
-	// Enable cluster connectivity for lookup functions when using kustomize patches
-	// Issue #2271: helm template runs client-side by default, causing lookup() to return empty values
-	// Pass --dry-run=server to enable cluster access for lookup while still using client-side rendering
-	// Only do this for operations that already require cluster access
-	var requiresCluster bool
-	switch helmfileCommand {
-	case "diff", "apply", "sync", "destroy", "delete", "test", "status":
-		// Commands that interact with the cluster
-		requiresCluster = true
-	case "template", "lint", "build", "pull", "fetch", "write-values", "list", "show-dag", "deps", "repos", "cache", "init", "completion", "help", "version":
-		// Commands that work locally without cluster access
-		requiresCluster = false
-	default:
-		// For unknown commands, assume cluster access (safer default)
-		requiresCluster = true
-	}
-
-	// Enable --dry-run=server for cluster-requiring commands to support lookup() function
-	// Issue #2271: helm template runs client-side by default, causing lookup() to return empty values
-	// The lookup() function can be used with or without patches, so we enable cluster access
-	// for all cluster-requiring operations (diff, apply, sync, etc.) but not for offline
-	// commands (template, lint, build, etc.)
-	// Issue #2309: Also pass --kube-context to chartify's internal helm template call
-	// Issue #2355: In Helm 4, --validate and --dry-run are mutually exclusive flags.
-	// When --validate is set, we skip adding --dry-run=server since --validate already
-	// provides server-side validation.
-	if requiresCluster {
-		// Get the effective kube-context for this release
-		kubeContext := st.getKubeContext(release)
-
-		// Build the additional args needed for cluster-requiring commands
-		var additionalArgs []string
-
-		// Add --kubeconfig if configured (Issue #2444)
-		if st.kubeconfig != "" && !strings.Contains(chartifyOpts.TemplateArgs, "--kubeconfig") {
-			additionalArgs = append(additionalArgs, "--kubeconfig", st.kubeconfig)
-		}
-
-		// Add --kube-context if configured (Issue #2309)
-		// Note: kube-context is independent of the validate/dry-run mutual exclusion
-		if kubeContext != "" && !strings.Contains(chartifyOpts.TemplateArgs, "--kube-context") {
-			additionalArgs = append(additionalArgs, "--kube-context", kubeContext)
-		}
-
-		// Add --dry-run=server if not already present (Issue #2271)
-		// Skip if --validate is set to avoid Helm 4 mutual exclusion error (Issue #2355)
-		if !opts.Validate && !strings.Contains(chartifyOpts.TemplateArgs, "--dry-run") {
-			additionalArgs = append(additionalArgs, "--dry-run=server")
-		}
-
-		// Append the additional args to TemplateArgs
-		if len(additionalArgs) > 0 {
-			if chartifyOpts.TemplateArgs == "" {
-				chartifyOpts.TemplateArgs = strings.Join(additionalArgs, " ")
-			} else {
-				chartifyOpts.TemplateArgs += " " + strings.Join(additionalArgs, " ")
-			}
-		}
-	}
+	// Build chartify's TemplateArgs: merge user-provided args (from --template-args
+	// or helmDefaults.templateArgs) and inject cluster-connectivity flags so the
+	// helm lookup() function can reach the cluster. See buildChartifyTemplateArgs.
+	chartifyOpts.TemplateArgs = st.buildChartifyTemplateArgs(
+		helmfileCommand,
+		st.getKubeContext(release),
+		opts.Validate,
+		st.effectiveTemplateArgs(opts.TemplateArgs),
+		chartifyOpts.TemplateArgs,
+	)
 
 	chartifyOpts.TemplateArgs = st.appendSkipSchemaValidationFlagToChartifyTemplateArgs(
 		chartifyOpts.TemplateArgs,
@@ -1838,6 +2101,10 @@ func (st *HelmState) processChartification(chartification *Chartify, release *Re
 	}
 
 	chartPath = out
+	// Track the chartify output directory for cleanup after all helm operations
+	// complete. The chartified chart at `out` is used by subsequent helm commands,
+	// so it cannot be removed yet. See issue #1799.
+	st.addChartifyTempDir(out)
 	// Skip `helm dep build` and `helm dep up` altogether when the chart is from remote or the dep is
 	// explicitly skipped.
 	buildDeps := !skipDeps
@@ -1853,7 +2120,7 @@ func (st *HelmState) appendSkipSchemaValidationFlagToChartifyTemplateArgs(templa
 }
 
 func hasTemplateArg(templateArgs, arg string) bool {
-	for _, token := range strings.Fields(templateArgs) {
+	for token := range strings.FieldsSeq(templateArgs) {
 		if token == arg || strings.HasPrefix(token, arg+"=") {
 			return true
 		}
@@ -1885,16 +2152,54 @@ func (st *HelmState) processLocalChart(normalizedChart, dir string, release *Rel
 	return chartPath, nil
 }
 
+// chartFetchFlags builds the `helm fetch` flags for a remote chart download, mirroring
+// the flags flagsForUpgrade applies for chart acquisition (version, verify, keyring,
+// TLS/plain-http) so a prefetched chart behaves identically to one helm would have
+// downloaded itself during `helm upgrade`. See issue #2741.
+func (st *HelmState) chartFetchFlags(release *ReleaseSpec) []string {
+	flags := st.chartVersionFlags(release)
+
+	// non-OCI chart should be verified here, matching flagsForUpgrade.
+	if !st.IsOCIChart(release.Chart) {
+		flags = st.appendVerifyFlags(flags, release)
+		flags = st.appendKeyringFlags(flags, release)
+	}
+
+	flags = st.appendChartDownloadFlags(flags, release)
+
+	return flags
+}
+
 // forcedDownloadChart handles forced chart downloads.
 // Locks are acquired during download and released immediately after.
+// A per-chart+version mutex serializes downloads within the process so that
+// concurrent releases using the same chart don't race on helm's repository
+// cache (issue #768).
 func (st *HelmState) forcedDownloadChart(chartName, dir string, release *ReleaseSpec, helm helmexec.Interface, opts ChartPrepareOptions) (string, error) {
-	// Check global chart cache first for non-OCI charts
+	cacheKey := st.getChartCacheKey(release)
+
+	// Fast path: check in-process cache without acquiring any lock.
 	// If found, another worker in this process already downloaded the chart.
 	// We don't need to acquire a lock - the tempDir won't be deleted until
 	// after helm operations complete (cleanup is deferred in withPreparedCharts).
-	cacheKey := st.getChartCacheKey(release)
 	if cachedPath, exists := st.checkChartCache(cacheKey); exists && st.fs.DirectoryExistsAt(cachedPath) {
 		st.logger.Debugf("Chart %s:%s already downloaded, using cached version at %s", chartName, release.Version, cachedPath)
+		return cachedPath, nil
+	}
+
+	// Serialize downloads per chart+version within this process.
+	// The chartPath generated below includes the release name (see
+	// DefaultFetchOutputDirTemplate), so per-chartPath file locks do NOT
+	// prevent concurrent `helm fetch` of the same chart by different releases.
+	// Without this mutex, two workers downloading the same chart concurrently
+	// race on helm's repository cache on Windows (issue #768).
+	downloadMu := st.getNamedRWMutex("chart-download:" + cacheKey.Chart + ":" + cacheKey.Version)
+	downloadMu.Lock()
+	defer downloadMu.Unlock()
+
+	// Double-check: another worker may have completed the download while we waited.
+	if cachedPath, exists := st.checkChartCache(cacheKey); exists && st.fs.DirectoryExistsAt(cachedPath) {
+		st.logger.Debugf("Chart %s:%s downloaded by another worker, using cached version at %s", chartName, release.Version, cachedPath)
 		return cachedPath, nil
 	}
 
@@ -1922,10 +2227,17 @@ func (st *HelmState) forcedDownloadChart(chartName, dir string, release *Release
 	}
 
 	// Download the chart
-	var fetchFlags []string
-	fetchFlags = st.appendChartVersionFlags(fetchFlags, release)
+	fetchFlags := st.chartFetchFlags(release)
 	fetchFlags = append(fetchFlags, "--untar", "--untardir", chartPath)
 	if err := helm.Fetch(chartName, fetchFlags...); err != nil {
+		// `helm pull --untar` extracts in place, so a failed fetch can leave a partially
+		// extracted chart behind. Chart.yaml is the first entry in a chart archive, so the
+		// leftover often contains a complete Chart.yaml and nothing else -- which
+		// findChartDirectory accepts, making the next run reuse it as a valid cache entry
+		// and render zero manifests without error. Remove it so the failure stays a failure.
+		if rmErr := os.RemoveAll(chartPath); rmErr != nil {
+			st.logger.Warnf("failed to remove partial chart download at %s: %v", chartPath, rmErr)
+		}
 		lockResult.Release(st.logger)
 		return "", err
 	}
@@ -2054,22 +2366,24 @@ func (st *HelmState) prepareChartForRelease(release *ReleaseSpec, helm helmexec.
 }
 
 // PrepareCharts downloads and prepares all charts for the selected releases.
-// Returns the chart paths and any errors encountered.
+// It returns the chart paths for the successfully prepared releases, the set of
+// releases that failed to prepare (keyed by release, with their errors), and any
+// errors encountered.
 //
 // Note: OCI chart locks are acquired and released during chart download within this function.
 // The tempDir cleanup is deferred until after helm operations complete in the caller,
 // so charts remain available during helm commands even though locks are released.
-func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurrency int, helmfileCommand string, opts ChartPrepareOptions) (map[PrepareChartKey]string, []error) {
+func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurrency int, helmfileCommand string, opts ChartPrepareOptions) (map[PrepareChartKey]string, map[PrepareChartKey]error, []error) {
 	if !opts.SkipResolve {
 		updated, err := st.ResolveDeps()
 		if err != nil {
-			return nil, []error{err}
+			return nil, nil, []error{err}
 		}
 		*st = *updated
 	}
 	selected, err := st.GetSelectedReleases(opts.IncludeNeeds, opts.IncludeTransitiveNeeds)
 	if err != nil {
-		return nil, []error{err}
+		return nil, nil, []error{err}
 	}
 
 	releases := releasesNeedCharts(selected)
@@ -2080,9 +2394,87 @@ func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurre
 		releases = filterReleasesForBuild(releases)
 	}
 
+	// Apply -chart override here, before the shared-chart grouping below reads
+	// release.Chart. It was previously applied later inside prepareChartForRelease,
+	// which meant grouping ran on each release's original chart and never noticed
+	// that all of them resolve to the same overridden chart.
+	if st.OverrideChart != "" {
+		for i := range releases {
+			releases[i].Chart = st.OverrideChart
+		}
+	}
+
+	// Initialize the chartify temp dir tracker before concurrent workers start,
+	// so that all workers share a single tracker instance. See issue #1799.
+	st.chartifyTempDirs = &chartifyTempDirTracker{}
+
+	// Issue #2741: releases sharing a remote chart+version are otherwise serialized by
+	// withChartOperationLock for the whole sync/diff, not just the download. Force a
+	// single materialized download per shared chart key here so release.ChartPath gets
+	// populated and withChartOperationLock's ChartPath != "" guard skips the lock for them.
+	// Charts unique to one release are left alone to preserve current behavior.
+	sharedChartKeys := map[ChartCacheKey]bool{}
+	if opts.PrefetchSharedRemoteCharts {
+		type prefetchStats struct {
+			count       int
+			flagSigs    map[string]bool
+			sampleFlags []string
+		}
+		stats := map[ChartCacheKey]*prefetchStats{}
+		for i := range releases {
+			release := &releases[i]
+			key := st.getChartCacheKey(release)
+			s, ok := stats[key]
+			if !ok {
+				s = &prefetchStats{flagSigs: map[string]bool{}}
+				stats[key] = s
+			}
+			s.count++
+			flags := st.chartFetchFlags(release)
+			// NUL can't appear in an OS argument, so this join is injective —
+			// unlike a space-joined signature, it can't collide two different
+			// flag slices (e.g. a keyring path containing a space and a
+			// flag-like token) into the same string.
+			s.flagSigs[strings.Join(flags, "\x00")] = true
+			s.sampleFlags = flags
+		}
+		for key, s := range stats {
+			// The download cache (checkChartCache/addToChartCache) is keyed by
+			// chart+version alone, not by acquisition flags. If releases sharing a
+			// chart+version disagree on --verify/--keyring/--plain-http/
+			// --insecure-skip-tls-verify/--devel, whichever release's worker wins the
+			// download race would silently decide those settings for the others. Only
+			// prefetch when every release sharing this key resolves to identical flags;
+			// otherwise fall back to today's per-release fetch (still correct, just not
+			// deduplicated).
+			//
+			// Only chart strings that resolve to a configured repository (or an OCI
+			// reference) are unambiguously remote. A bare "dir/chart"-shaped string with
+			// no matching `repositories:` entry is conventionally a local chart path
+			// (e.g. "charts/frontend") and must be left to the existing local-directory
+			// resolution, not force-fetched as if it were a registry chart.
+			//
+			// --verify is also disqualifying: forcedDownloadChart untars the chart, and
+			// flagsForUpgrade later re-adds --verify for the upgrade itself (it can't
+			// tell the chart was already verified at fetch time). Helm's VerifyChart only
+			// accepts a packaged .tgz/provenance pair, not an unpacked directory, so
+			// upgrading a prefetched chart with verify enabled would fail. Leave verified
+			// charts on the existing serialized remote-chart path instead.
+			if s.count > 1 && len(s.flagSigs) == 1 && !slices.Contains(s.sampleFlags, "--verify") && st.isPrefetchEligibleChart(key.Chart) {
+				sharedChartKeys[key] = true
+			}
+		}
+	}
+
 	var prepareChartInfoMutex sync.Mutex
 
 	prepareChartInfo := make(map[PrepareChartKey]string, len(releases))
+
+	// Releases that failed to prepare. When opts.AllowFailedReleases is set,
+	// these releases are excluded from the returned chart paths so that callers
+	// can skip them instead of executing them against their un-prepared chart
+	// references.
+	failedReleases := make(map[PrepareChartKey]error)
 
 	errs := []error{}
 
@@ -2102,7 +2494,22 @@ func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurre
 		},
 		func(workerIndex int) {
 			for release := range jobQueue {
-				result := st.prepareChartForRelease(release, helm, dir, helmfileCommand, opts, workerIndex)
+				releaseOpts := opts
+				if sharedChartKeys[st.getChartCacheKey(release)] {
+					releaseOpts.ForceDownload = true
+				}
+				_, relSpan := st.startReleaseSpan("prepare", release)
+				prepareStart := time.Now()
+				result := st.prepareChartForRelease(release, helm, dir, helmfileCommand, releaseOpts, workerIndex)
+				endReleaseSpan(relSpan, "prepare", release, prepareStart, result.err)
+				if result.err != nil {
+					// Error results returned by prepareChartForRelease may lack the
+					// release identity. Complete it here, so that the failure can be
+					// attributed to the correct release in failedReleases below.
+					result.releaseName = release.Name
+					result.releaseNamespace = release.Namespace
+					result.releaseContext = release.KubeContext
+				}
 				results <- result
 			}
 		},
@@ -2112,7 +2519,15 @@ func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurre
 
 				if downloadRes.err != nil {
 					errs = append(errs, downloadRes.err)
-					return
+
+					if !opts.AllowFailedReleases {
+						return
+					}
+
+					// Continue processing the other releases and record which one
+					// failed, so that the caller can skip it during execution.
+					failedReleases[chartPrepareResultKey(downloadRes)] = downloadRes.err
+					continue
 				}
 				func() {
 					prepareChartInfoMutex.Lock()
@@ -2132,21 +2547,40 @@ func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurre
 		},
 	)
 
-	if len(errs) > 0 {
-		return nil, errs
+	if len(errs) > 0 && !opts.AllowFailedReleases {
+		return nil, nil, errs
 	}
 
 	if len(builds) > 0 {
-		if err := st.runHelmDepBuilds(helm, concurrency, builds, opts); err != nil {
-			return nil, []error{err}
+		if err := st.runHelmDepBuilds(helm, concurrency, builds, opts, failedReleases); err != nil {
+			if !opts.AllowFailedReleases {
+				return nil, nil, []error{err}
+			}
+			errs = append(errs, err)
 		}
 	}
 
-	return prepareChartInfo, nil
+	// Drop the chart paths of releases whose `helm dep build` failed (only
+	// possible with opts.AllowFailedReleases), so that callers skip them too.
+	for key := range failedReleases {
+		delete(prepareChartInfo, key)
+	}
+
+	return prepareChartInfo, failedReleases, errs
+}
+
+// chartPrepareResultKey returns the map key identifying the release a chart
+// preparation result belongs to.
+func chartPrepareResultKey(r *chartPrepareResult) PrepareChartKey {
+	return PrepareChartKey{
+		Name:        r.releaseName,
+		Namespace:   r.releaseNamespace,
+		KubeContext: r.releaseContext,
+	}
 }
 
 // nolint: unparam
-func (st *HelmState) runHelmDepBuilds(helm helmexec.Interface, concurrency int, builds []*chartPrepareResult, opts ChartPrepareOptions) error {
+func (st *HelmState) runHelmDepBuilds(helm helmexec.Interface, concurrency int, builds []*chartPrepareResult, opts ChartPrepareOptions, failedReleases map[PrepareChartKey]error) error {
 	// NOTES:
 	// 1. `helm dep build` fails when it was run concurrency on the same chart.
 	//    To avoid that, we run `helm dep build` only once per each local chart.
@@ -2170,7 +2604,15 @@ func (st *HelmState) runHelmDepBuilds(helm helmexec.Interface, concurrency int, 
 
 	if anySkipRefresh && !opts.SkipRefresh && !st.HelmDefaults.SkipRefresh && st.NeedsRepoUpdate() {
 		if err := helm.UpdateRepo(); err != nil {
-			return fmt.Errorf("updating repo: %w", err)
+			err = fmt.Errorf("updating repo: %w", err)
+			if opts.AllowFailedReleases {
+				// None of the dep builds below can be trusted to produce usable
+				// charts: mark all of them as failed and let the caller skip them.
+				for _, r := range builds {
+					failedReleases[chartPrepareResultKey(r)] = err
+				}
+			}
+			return err
 		}
 	}
 
@@ -2199,7 +2641,14 @@ func (st *HelmState) runHelmDepBuilds(helm helmexec.Interface, concurrency int, 
 				continue
 			}
 
-			return fmt.Errorf("building dependencies of local chart: %w", err)
+			err = fmt.Errorf("building dependencies of local chart %q for release %q: %w", r.chartName, r.releaseName, err)
+			if opts.AllowFailedReleases {
+				// Record the failed release and keep building the remaining charts.
+				failedReleases[chartPrepareResultKey(r)] = err
+				continue
+			}
+
+			return err
 		}
 	}
 
@@ -2219,6 +2668,9 @@ type TemplateOpts struct {
 	ShowOnly          []string
 	// Propagate '--skip-schema-validation' to helmv3 template and helm install
 	SkipSchemaValidation bool
+	// TemplateArgs are extra args appended to "helm template" (e.g. "--dry-run=server"
+	// to enable the lookup() function for `helmfile template`).
+	TemplateArgs string
 }
 
 type TemplateOpt interface{ Apply(*TemplateOpts) }
@@ -2350,7 +2802,7 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 
 		st.ApplyOverrides(release)
 
-		generatedFiles, err := st.generateValuesFiles(helm, release, i)
+		generatedFiles, err := st.generateValuesFiles(helm, release, i, false)
 		if err != nil {
 			return []error{err}
 		}
@@ -2400,6 +2852,14 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 			}
 		}
 
+		if len(release.SetValues) > 0 || len(release.SetStringValues) > 0 || len(opts.Set) > 0 {
+			// Normalize nested YAML maps to the string keys Helm's parser expects.
+			merged = maputil.DeepCopyMap(merged)
+			if err := st.applyWriteValuesSet(release, opts.Set, merged); err != nil {
+				return []error{fmt.Errorf("applying set values for release %s: %w", release.Name, err)}
+			}
+		}
+
 		var buf bytes.Buffer
 
 		encoder := yaml.NewEncoder(&buf)
@@ -2417,6 +2877,67 @@ func (st *HelmState) WriteReleasesValues(helm helmexec.Interface, additionalValu
 	}
 
 	return nil
+}
+
+// applyWriteValuesSet applies the release's set, setString and set.file entries and the
+// CLI --set values onto merged, in the order Helm applies the corresponding flags:
+// --set, then --set-string, then --set-file. The entries are rendered into the exact
+// flags the release would pass to Helm and replayed with Helm's own strvals parser, so
+// the written values match what the release gets when templating. Secrets are resolved
+// (excludeSecrets is false): like decrypted `secrets:` files, the output is sensitive.
+func (st *HelmState) applyWriteValuesSet(release *ReleaseSpec, cliSet []string, merged map[string]any) error {
+	flags, err := st.setFlags(release.SetValues, false)
+	if err != nil {
+		return err
+	}
+
+	var values, files []string
+	for pair := range slices.Chunk(flags, 2) {
+		switch pair[0] {
+		case "--set":
+			values = append(values, pair[1])
+		case "--set-file":
+			files = append(files, pair[1])
+		default:
+			return fmt.Errorf("unexpected flag %q rendered from the set entries", pair[0])
+		}
+	}
+
+	for _, value := range append(values, cliSet...) {
+		if err := strvals.ParseInto(value, merged); err != nil {
+			return err
+		}
+	}
+
+	stringFlags, err := st.setStringFlags(release.SetStringValues, false)
+	if err != nil {
+		return err
+	}
+	for _, value := range flagValues(stringFlags) {
+		if err := strvals.ParseIntoString(value, merged); err != nil {
+			return err
+		}
+	}
+
+	for _, file := range files {
+		if err := strvals.ParseIntoFile(file, merged, func(path []rune) (any, error) {
+			data, err := st.fs.ReadFile(string(path))
+			return string(data), err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// flagValues returns the value of every "flag value" pair in flags, e.g. the --set-string
+// pairs rendered by setStringFlags.
+func flagValues(flags []string) []string {
+	values := make([]string, 0, len(flags)/2)
+	for pair := range slices.Chunk(flags, 2) {
+		values = append(values, pair[1])
+	}
+	return values
 }
 
 type LintOpts struct {
@@ -2662,6 +3183,10 @@ type diffPrepareResult struct {
 	files                   []string
 	upgradeDueToSkippedDiff bool
 	suppressDiff            bool
+	// deployed reports whether the release exists in the "deployed" state.
+	// It is only populated when the caller acts on the diff result
+	// (detailedExitCode); it is always false for a plain diff.
+	deployed bool
 }
 
 // commonDiffFlags returns common flags for helm diff, not in release-specific context
@@ -2725,28 +3250,36 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 	for _, o := range opts {
 		o.Apply(opt)
 	}
+	// While diffing without --show-secrets, keep `secretref+...` entries
+	// unresolved in temporary values files so secret values don't leak into
+	// the diff output. See https://github.com/helmfile/helmfile/issues/2738
+	opt.ExcludeSecrets = !showSecrets
 
 	mu := &sync.RWMutex{}
-	installedReleases := map[string]bool{}
+	deployedReleases := map[string]bool{}
 
-	isInstalled := func(r *ReleaseSpec) (bool, error) {
+	isDeployed := func(r *ReleaseSpec) (bool, error) {
 		id := ReleaseToID(r)
 
 		mu.RLock()
-		v, ok := installedReleases[id]
+		v, ok := deployedReleases[id]
 		mu.RUnlock()
 
 		if ok {
 			return v, nil
 		}
 
-		v, err := st.isReleaseInstalled(st.createHelmContext(r, 0), helm, *r)
+		// A release that exists but is not in the "deployed" state (failed,
+		// pending, ...) is reported as not-deployed so that the diff/apply
+		// pipeline below triggers the upgrade instead of skipping it.
+		installed, v, chart, err := st.releaseInstallState(st.createHelmContext(r, 0), helm, *r)
 		if err != nil {
 			return false, err
 		}
+		opt.Summary.recordInstallState(r, installed, chart)
 
 		mu.Lock()
-		installedReleases[id] = v
+		deployedReleases[id] = v
 		mu.Unlock()
 
 		return v, nil
@@ -2778,7 +3311,7 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 		concurrency,
 		numReleases,
 		func() {
-			for i := 0; i < numReleases; i++ {
+			for i := range numReleases {
 				jobs <- releases[i]
 			}
 			close(jobs)
@@ -2795,22 +3328,22 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 				}
 
 				if opt.SkipDiffOnInstall {
-					installed, err := isInstalled(release)
+					deployed, err := isDeployed(release)
 					if err != nil {
 						errs = append(errs, err)
-					} else if !installed {
+					} else if !deployed {
 						results <- diffPrepareResult{release: release, upgradeDueToSkippedDiff: true, suppressDiff: suppressDiff}
 						continue
 					}
 				}
 
 				var disableValidation bool
-				if release.DisableValidationOnInstall != nil && *release.DisableValidationOnInstall {
-					installed, err := isInstalled(release)
+				if (release.DisableValidationOnInstall != nil && *release.DisableValidationOnInstall) || opt.SkipDiffValidationOnInstall {
+					deployed, err := isDeployed(release)
 					if err != nil {
 						errs = append(errs, err)
 					} else {
-						disableValidation = !installed
+						disableValidation = !deployed
 					}
 				}
 
@@ -2838,6 +3371,24 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 
 				flags = st.appendValuesControlModeFlag(flags, opt.ReuseValues, opt.ResetValues, release)
 
+				// Determine the deployed state for every diffed release, but
+				// only when the caller treats a "changed" result as actionable
+				// (helmfile apply, or diff --detailed-exitcode): a non-deployed
+				// (failed/pending) release must be re-upgraded even when the
+				// diff shows no changes. A plain `helmfile diff` never acts on
+				// the result, so it skips this extra, unconditional `helm list`
+				// probe (the flag-specific isDeployed calls in the branches
+				// above remain, as they predate this behavior). The isDeployed
+				// cache usually already holds the answer from the branches
+				// above.
+				var deployed bool
+				if detailedExitCode && len(errs) == 0 {
+					deployed, err = isDeployed(release)
+					if err != nil {
+						errs = append(errs, err)
+					}
+				}
+
 				flags = append(flags, commonDiffFlags...)
 
 				if len(errs) > 0 {
@@ -2845,14 +3396,15 @@ func (st *HelmState) prepareDiffReleases(helm helmexec.Interface, additionalValu
 					for i, e := range errs {
 						rsErrs[i] = newReleaseFailedError(release, e)
 					}
+					opt.Summary.recordError(release, rsErrs[0])
 					results <- diffPrepareResult{errors: rsErrs, files: files, suppressDiff: suppressDiff}
 				} else {
-					results <- diffPrepareResult{release: release, flags: flags, errors: []*ReleaseError{}, files: files, suppressDiff: suppressDiff}
+					results <- diffPrepareResult{release: release, flags: flags, errors: []*ReleaseError{}, files: files, suppressDiff: suppressDiff, deployed: deployed}
 				}
 			}
 		},
 		func() {
-			for i := 0; i < numReleases; i++ {
+			for range numReleases {
 				res := <-results
 				if len(res.errors) > 0 {
 					for _, e := range res.errors {
@@ -2905,11 +3457,16 @@ type DiffOpts struct {
 	Color bool
 	// NoColor forces disabling the color output on helm-diff.
 	// If this is true, Color has no effect.
-	NoColor                 bool
-	Set                     []string
-	SkipCleanup             bool
-	SkipDiffOnInstall       bool
-	DiffArgs                string
+	NoColor                     bool
+	Set                         []string
+	SkipCleanup                 bool
+	SkipDiffOnInstall           bool
+	SkipDiffValidationOnInstall bool
+	DiffArgs                    string
+	// TemplateArgs are extra args appended to the helm template/diff rendering
+	// (e.g. "--dry-run=server" to enable the helm lookup function during `helmfile
+	// apply`/`diff`, which render via helm-diff). See issue #1833.
+	TemplateArgs            string
 	ReuseValues             bool
 	ResetValues             bool
 	PostRenderer            string
@@ -2917,9 +3474,20 @@ type DiffOpts struct {
 	SuppressOutputLineRegex []string
 	SkipSchemaValidation    bool
 	TakeOwnership           bool
+	ServerSide              string
 	// DetectedKubeVersion is the Kubernetes version detected from the cluster.
 	// This is used when kubeVersion is not specified in helmfile.yaml
 	DetectedKubeVersion string
+	// ExcludeSecrets makes vals leave `secretref+...` entries in values
+	// unresolved while rendering temporary values files for diffing, so that
+	// secret values never leak into the diff output. Enabled for
+	// `helmfile diff` unless --show-secrets is set.
+	// See https://github.com/helmfile/helmfile/issues/2738
+	ExcludeSecrets bool
+	// Summary, when set, receives what the diff found for each release, and
+	// makes the diff go on past releases that fail to prepare. It forces
+	// helm-diff's --detailed-exitcode, which tells changed releases apart.
+	Summary *DiffSummary
 }
 
 func (o *DiffOpts) Apply(opts *DiffOpts) {
@@ -2942,6 +3510,12 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 		o.Apply(opts)
 	}
 
+	// A summary must tell changed releases from unchanged ones, which helm-diff
+	// only reports through its exit code under --detailed-exitcode.
+	if opts.Summary != nil {
+		detailedExitCode = true
+	}
+
 	preps, prepErrs := st.prepareDiffReleases(helm, additionalValues, workerLimit, detailedExitCode, stripTrailingCR, includeTests, suppress, suppressSecrets, showSecrets, noHooks, opts)
 
 	if !opts.SkipCleanup {
@@ -2952,7 +3526,8 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 		}()
 	}
 
-	if len(prepErrs) > 0 {
+	// A summary reports the failed releases and still diffs the others.
+	if len(prepErrs) > 0 && opts.Summary == nil {
 		return []ReleaseSpec{}, prepErrs
 	}
 
@@ -2961,7 +3536,7 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 
 	rs := []ReleaseSpec{}
 	outputs := map[string]*bytes.Buffer{}
-	errs := []error{}
+	errs := append([]error{}, prepErrs...)
 
 	// The exit code returned by helm-diff when it detected any changes
 	HelmDiffExitCodeChanged := 2
@@ -2970,7 +3545,7 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 		workerLimit,
 		len(preps),
 		func() {
-			for i := 0; i < len(preps); i++ {
+			for i := range preps {
 				jobQueue <- &preps[i]
 			}
 			close(jobQueue)
@@ -2980,6 +3555,9 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 				flags := prep.flags
 				release := prep.release
 				buf := &bytes.Buffer{}
+
+				relCtx, relSpan := st.startReleaseSpan("diff", release)
+				diffStart := time.Now()
 
 				releaseSuppressDiff := suppressDiff
 				if prep.suppressDiff {
@@ -2993,31 +3571,60 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 					chartPath = normalizeChart(st.basePath, chartPath)
 				}
 
+				var diffSpanErr error
 				if prep.upgradeDueToSkippedDiff {
+					// Code 2 (changes detected) is an expected outcome, not a
+					// span/metric error.
 					results <- diffResult{release, &ReleaseError{ReleaseSpec: release, err: nil, Code: HelmDiffExitCodeChanged}, buf}
-				} else if err := helm.DiffRelease(st.createHelmContextWithWriter(release, buf), release.Name, chartPath, release.Namespace, releaseSuppressDiff, flags...); err != nil {
+				} else if err := st.withChartOperationLock(release, chartPath, func() error {
+					diffContext := st.createHelmContextWithWriter(release, buf)
+					diffContext.Ctx = relCtx
+					return helm.DiffRelease(diffContext, release.Name, chartPath, release.Namespace, releaseSuppressDiff, flags...)
+				}); err != nil {
+					var relErr *ReleaseError
 					switch e := err.(type) {
 					case helmexec.ExitError:
 						// Propagate any non-zero exit status from the external command like `helm` that is failed under the hood
-						results <- diffResult{release, &ReleaseError{release, err, e.ExitStatus()}, buf}
+						relErr = &ReleaseError{release, err, e.ExitStatus()}
 					default:
-						results <- diffResult{release, &ReleaseError{release, err, 0}, buf}
+						relErr = &ReleaseError{release, err, 0}
 					}
+					results <- diffResult{release, relErr, buf}
+					if relErr.Code != HelmDiffExitCodeChanged {
+						diffSpanErr = relErr
+					}
+				} else if detailedExitCode && !prep.deployed {
+					// diff found no changes, but the release is not in the
+					// "deployed" state: report it as changed so that apply
+					// reruns the upgrade instead of silently skipping a
+					// failed release.
+					st.logger.Infof("Release %s is not in the deployed state; treating it as changed", release.Name)
+					results <- diffResult{release, &ReleaseError{ReleaseSpec: release, err: nil, Code: HelmDiffExitCodeChanged}, buf}
 				} else {
 					// diff succeeded, found no changes
 					results <- diffResult{release, nil, buf}
 				}
 
 				if triggerCleanupEvents {
-					if _, err := st.TriggerCleanupEvent(prep.release, "diff"); err != nil {
+					if _, err := st.TriggerCleanupEvent(prep.release, "diff", relCtx); err != nil {
 						st.logger.Warnf("warn: %v\n", err)
 					}
 				}
+
+				endReleaseSpan(relSpan, "diff", release, diffStart, diffSpanErr)
 			}
 		},
 		func() {
-			for i := 0; i < len(preps); i++ {
+			for range preps {
 				res := <-results
+				switch {
+				case res.err == nil:
+					opts.Summary.recordDiff(res.release, false)
+				case res.err.Code == HelmDiffExitCodeChanged:
+					opts.Summary.recordDiff(res.release, true)
+				default:
+					opts.Summary.recordError(res.release, res.err)
+				}
 				if res.err != nil {
 					errs = append(errs, res.err)
 					if res.err.Code == HelmDiffExitCodeChanged {
@@ -3043,7 +3650,7 @@ func (st *HelmState) DiffReleases(helm helmexec.Interface, additionalValues []st
 }
 
 func (st *HelmState) ReleaseStatuses(helm helmexec.Interface, workerLimit int) []error {
-	return st.scatterGatherReleases(helm, workerLimit, func(release ReleaseSpec, workerIndex int) error {
+	return st.scatterGatherReleases(helm, workerLimit, "status", skipUndesired, func(ctx gocontext.Context, release ReleaseSpec, workerIndex int) error {
 		if !release.Desired() {
 			return nil
 		}
@@ -3056,13 +3663,18 @@ func (st *HelmState) ReleaseStatuses(helm helmexec.Interface, workerLimit int) [
 		}
 		flags = st.appendConnectionFlags(flags, &release)
 
-		return helm.ReleaseStatus(st.createHelmContext(&release, workerIndex), release.Name, flags...)
+		statusContext := st.createHelmContext(&release, workerIndex)
+		statusContext.Ctx = ctx
+		return helm.ReleaseStatus(statusContext, release.Name, flags...)
 	})
 }
 
 // DeleteReleases wrapper for executing helm delete on the releases
 func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm helmexec.Interface, concurrency int, purge bool, cascade string) []error {
-	return st.scatterGatherReleases(helm, concurrency, func(release ReleaseSpec, workerIndex int) error {
+	// m guards affectedReleases, which is mutated by concurrent workers.
+	m := new(sync.Mutex)
+
+	return st.scatterGatherReleases(helm, concurrency, "delete", nil, func(ctx gocontext.Context, release ReleaseSpec, workerIndex int) error {
 		st.ApplyOverrides(&release)
 
 		flags := make([]string, 0)
@@ -3073,12 +3685,15 @@ func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm hel
 			flags = append(flags, "--namespace", release.Namespace)
 		}
 		context := st.createHelmContext(&release, workerIndex)
+		context.Ctx = ctx
 
 		start := time.Now()
-		if _, err := st.triggerReleaseEvent("preuninstall", nil, &release, "delete"); err != nil {
+		if _, err := st.triggerReleaseEvent("preuninstall", nil, &release, "delete", ctx); err != nil {
 			release.duration = time.Since(start)
 
-			affectedReleases.DeleteFailed = append(affectedReleases.Failed, &release)
+			m.Lock()
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, &release)
+			m.Unlock()
 
 			return err
 		}
@@ -3086,19 +3701,25 @@ func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm hel
 		if err := helm.DeleteRelease(context, release.Name, flags...); err != nil {
 			release.duration = time.Since(start)
 
-			affectedReleases.DeleteFailed = append(affectedReleases.Failed, &release)
+			m.Lock()
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, &release)
+			m.Unlock()
 			return err
 		}
 
-		if _, err := st.triggerReleaseEvent("postuninstall", nil, &release, "delete"); err != nil {
+		if _, err := st.triggerReleaseEvent("postuninstall", nil, &release, "delete", ctx); err != nil {
 			release.duration = time.Since(start)
 
-			affectedReleases.DeleteFailed = append(affectedReleases.Failed, &release)
+			m.Lock()
+			affectedReleases.DeleteFailed = append(affectedReleases.DeleteFailed, &release)
+			m.Unlock()
 			return err
 		}
 		release.duration = time.Since(start)
 
+		m.Lock()
 		affectedReleases.Deleted = append(affectedReleases.Deleted, &release)
+		m.Unlock()
 		return nil
 	})
 }
@@ -3123,7 +3744,7 @@ func (st *HelmState) TestReleases(helm helmexec.Interface, cleanup bool, timeout
 		o(&opts)
 	}
 
-	return st.scatterGatherReleases(helm, concurrency, func(release ReleaseSpec, workerIndex int) error {
+	return st.scatterGatherReleases(helm, concurrency, "test", skipUndesired, func(ctx gocontext.Context, release ReleaseSpec, workerIndex int) error {
 		if !release.Desired() {
 			return nil
 		}
@@ -3147,7 +3768,9 @@ func (st *HelmState) TestReleases(helm helmexec.Interface, cleanup bool, timeout
 		flags = st.appendConnectionFlags(flags, &release)
 		flags = st.appendChartDownloadFlags(flags, &release)
 
-		return helm.TestRelease(st.createHelmContext(&release, workerIndex), release.Name, flags...)
+		testContext := st.createHelmContext(&release, workerIndex)
+		testContext.Ctx = ctx
+		return helm.TestRelease(testContext, release.Name, flags...)
 	})
 }
 
@@ -3172,12 +3795,8 @@ func (st *HelmState) GetReleasesWithLabels() []ReleaseSpec {
 		spec := r
 		labels := map[string]string{}
 		// apply common labels
-		for k, v := range st.CommonLabels {
-			labels[k] = v
-		}
-		for k, v := range spec.Labels {
-			labels[k] = v
-		}
+		maps.Copy(labels, st.CommonLabels)
+		maps.Copy(labels, spec.Labels)
 		// Let the release name, namespace, and chart be used as a tag
 		labels["name"] = r.Name
 		labels["namespace"] = r.Namespace
@@ -3190,16 +3809,72 @@ func (st *HelmState) GetReleasesWithLabels() []ReleaseSpec {
 	return rs
 }
 
+// reservedLabelWarnings reports user-defined "dir" labels, which are shadowed
+// by the auto-populated value at match time. Scheduled to become an error.
+func (st *HelmState) reservedLabelWarnings() []string {
+	var warnings []string
+	if _, ok := st.CommonLabels[DirLabel]; ok {
+		warnings = append(warnings, fmt.Sprintf("commonLabels uses reserved key %q (auto-populated for dir-based filtering); it is ignored for selectors and will be rejected in a future release, rename it", DirLabel))
+	}
+	for _, name := range slices.Sorted(maps.Keys(st.Templates)) {
+		if _, ok := st.Templates[name].Labels[DirLabel]; ok {
+			warnings = append(warnings, fmt.Sprintf("template %q uses reserved label key %q (auto-populated for dir-based filtering); it is ignored for selectors and will be rejected in a future release, rename it", name, DirLabel))
+		}
+	}
+	for _, r := range st.Releases {
+		if _, ok := r.Labels[DirLabel]; ok {
+			warnings = append(warnings, fmt.Sprintf("release %q uses reserved label key %q (auto-populated for dir-based filtering); it is ignored for selectors and will be rejected in a future release, rename it", r.Name, DirLabel))
+		}
+	}
+	return warnings
+}
+
+// dirLabel returns the auto-populated "dir" label value: basePath relative
+// to rootDir in normalized slash form, or "" when either is unset or basePath
+// escapes rootDir via "..". Releases from such states (remote helmfiles,
+// outside-root sub-helmfiles loaded via `helmfiles: ../shared/...`) carry no
+// dir label and do not participate in dir-based filtering. basePath may be
+// "." in single-file mode; the caller has chdir'd to the state's directory
+// by then so filepath.Abs returns the correct absolute path.
+func (st *HelmState) dirLabel() string {
+	if st.rootDir == "" || st.basePath == "" {
+		return ""
+	}
+	base := st.basePath
+	if !filepath.IsAbs(base) {
+		abs, err := st.absPath(base)
+		if err != nil {
+			return ""
+		}
+		base = abs
+	}
+	rel, ok := DirRelativeToRoot(st.rootDir, base)
+	if !ok {
+		return ""
+	}
+	return rel
+}
+
+// absPath resolves p against the state's filesystem abstraction so paths
+// like "." land in the active state directory both in production (where
+// within() has chdir'd) and in tests (which simulate CWD via a fake FS).
+func (st *HelmState) absPath(p string) (string, error) {
+	if st.fs != nil && st.fs.Abs != nil {
+		return st.fs.Abs(p)
+	}
+	return filepath.Abs(p)
+}
+
 func (st *HelmState) SelectReleases(includeNeeds bool, includeTransitiveNeeds bool) ([]Release, error) {
 	values := st.Values()
-	rs, err := markExcludedReleases(st.Releases, st.Selectors, values, includeNeeds, includeTransitiveNeeds)
+	rs, err := markExcludedReleases(st.Releases, st.Selectors, values, st.dirLabel(), includeNeeds, includeTransitiveNeeds)
 	if err != nil {
 		return nil, err
 	}
 	return rs, nil
 }
 
-func markExcludedReleases(releases []ReleaseSpec, selectors []string, values map[string]any, includeNeeds bool, includeTransitiveNeeds bool) ([]Release, error) {
+func markExcludedReleases(releases []ReleaseSpec, selectors []string, values map[string]any, dirLabel string, includeNeeds bool, includeTransitiveNeeds bool) ([]Release, error) {
 	var filteredReleases []Release
 	filters := []ReleaseFilter{}
 	for _, label := range selectors {
@@ -3211,8 +3886,9 @@ func markExcludedReleases(releases []ReleaseSpec, selectors []string, values map
 	}
 	for _, r := range releases {
 		var filterMatch bool
+		matchTarget := withDirLabel(r, dirLabel)
 		for _, f := range filters {
-			if f.Match(r) {
+			if f.Match(matchTarget) {
 				filterMatch = true
 				break
 			}
@@ -3240,7 +3916,8 @@ func markExcludedReleases(releases []ReleaseSpec, selectors []string, values map
 // ConditionEnabled checks if a release condition is enabled based on the provided values.
 // It takes a ReleaseSpec and a map of values as input.
 // If the condition is not specified, it returns true.
-// If the condition is specified but not in the form 'foo.enabled', it returns an error.
+// If the condition is a boolean literal (true/false), it returns the corresponding boolean value.
+// If the condition is specified but not a boolean literal or in the form 'foo.enabled', it returns an error.
 // If the condition is specified and the corresponding value is found in the values map,
 // it checks if the 'enabled' field is set to true. If so, it returns true.
 // Otherwise, it returns false.
@@ -3250,21 +3927,28 @@ func ConditionEnabled(r ReleaseSpec, values map[string]any) (bool, error) {
 	if len(r.Condition) == 0 {
 		return true, nil
 	}
+
+	switch strings.ToLower(r.Condition) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+
 	iValues := values
 	keys := strings.Split(r.Condition, ".")
 	if keys[len(keys)-1] != "enabled" {
 		return false, fmt.Errorf("Condition value must be in the form 'foo.enabled' where 'foo' can be modified as necessary")
 	}
 
-	currentKey := ""
-	for _, key := range keys[:len(keys)-1] {
-		currentKey = fmt.Sprintf("%s.%s", currentKey, key)
+	for i, key := range keys[:len(keys)-1] {
+		currentKey := strings.Join(keys[:i+1], ".")
 		value, ok := iValues[key]
 		if !ok {
 			return false, fmt.Errorf("environment values field '%s' not found", currentKey)
 		}
 
-		iValues, ok = value.(map[string]interface{})
+		iValues, ok = value.(map[string]any)
 		if !ok {
 			return false, fmt.Errorf("environment values field '%s' is not a map", currentKey)
 		}
@@ -3392,7 +4076,7 @@ func (st *HelmState) TriggerGlobalCleanupEvent(helmfileCommand string, evtErr er
 	return st.triggerGlobalReleaseEvent("cleanup", evtErr, helmfileCommand)
 }
 
-func (st *HelmState) triggerGlobalReleaseEvent(evt string, evtErr error, helmfileCmd string) (bool, error) {
+func (st *HelmState) triggerGlobalReleaseEvent(evt string, evtErr error, helmfileCmd string, parent ...gocontext.Context) (bool, error) {
 	bus := &event.Bus{
 		Hooks:         st.Hooks,
 		StateFilePath: st.FilePath,
@@ -3402,6 +4086,7 @@ func (st *HelmState) triggerGlobalReleaseEvent(evt string, evtErr error, helmfil
 		Env:           st.Env,
 		Logger:        st.logger,
 		Fs:            st.fs,
+		Ctx:           traceOnlyContext(parent...),
 	}
 	data := map[string]any{
 		"HelmfileCommand": helmfileCmd,
@@ -3413,23 +4098,23 @@ func (st *HelmState) triggerPrepareEvent(r *ReleaseSpec, helmfileCommand string)
 	return st.triggerReleaseEvent("prepare", nil, r, helmfileCommand)
 }
 
-func (st *HelmState) TriggerCleanupEvent(r *ReleaseSpec, helmfileCommand string) (bool, error) {
-	return st.triggerReleaseEvent("cleanup", nil, r, helmfileCommand)
+func (st *HelmState) TriggerCleanupEvent(r *ReleaseSpec, helmfileCommand string, parent ...gocontext.Context) (bool, error) {
+	return st.triggerReleaseEvent("cleanup", nil, r, helmfileCommand, parent...)
 }
 
-func (st *HelmState) triggerPresyncEvent(r *ReleaseSpec, helmfileCommand string) (bool, error) {
-	return st.triggerReleaseEvent("presync", nil, r, helmfileCommand)
+func (st *HelmState) triggerPresyncEvent(r *ReleaseSpec, helmfileCommand string, parent ...gocontext.Context) (bool, error) {
+	return st.triggerReleaseEvent("presync", nil, r, helmfileCommand, parent...)
 }
 
-func (st *HelmState) triggerPostsyncEvent(r *ReleaseSpec, evtErr error, helmfileCommand string) (bool, error) {
-	return st.triggerReleaseEvent("postsync", evtErr, r, helmfileCommand)
+func (st *HelmState) triggerPostsyncEvent(r *ReleaseSpec, evtErr error, helmfileCommand string, parent ...gocontext.Context) (bool, error) {
+	return st.triggerReleaseEvent("postsync", evtErr, r, helmfileCommand, parent...)
 }
 
 func (st *HelmState) TriggerPreapplyEvent(r *ReleaseSpec, helmfileCommand string) (bool, error) {
 	return st.triggerReleaseEvent("preapply", nil, r, helmfileCommand)
 }
 
-func (st *HelmState) triggerReleaseEvent(evt string, evtErr error, r *ReleaseSpec, helmfileCmd string) (bool, error) {
+func (st *HelmState) triggerReleaseEvent(evt string, evtErr error, r *ReleaseSpec, helmfileCmd string, parent ...gocontext.Context) (bool, error) {
 	bus := &event.Bus{
 		Hooks:         r.Hooks,
 		StateFilePath: st.FilePath,
@@ -3439,6 +4124,7 @@ func (st *HelmState) triggerReleaseEvent(evt string, evtErr error, r *ReleaseSpe
 		Env:           st.Env,
 		Logger:        st.logger,
 		Fs:            st.fs,
+		Ctx:           traceOnlyContext(parent...),
 	}
 	vals := st.Values()
 	data := map[string]any{
@@ -3511,16 +4197,20 @@ type DependencyError struct {
 	Dependency ReleaseSpec
 }
 
-// hasTransitiveDependencyWithInstallFalse checks if a release has a transitive dependency with Install set to false.
+// HasTransitiveDependencyWithInstalledFalse walks the transitive needs of the release and returns a
+// DependencyError for the first release found with installed: false, or nil if there is none.
+// The visited map is keyed by release ID so that releases sharing a name are not conflated.
 func (st *HelmState) HasTransitiveDependencyWithInstalledFalse(release ReleaseSpec, visited map[string]bool) *DependencyError {
-	if visited[release.Name] {
+	id := ReleaseToID(&release)
+	if visited[id] {
 		return nil
 	}
-	visited[release.Name] = true
+	visited[id] = true
 
 	for _, dep := range release.Needs {
 		for _, r := range st.Releases {
-			if r.Name == dep {
+			// Needs are rewritten into release IDs by ApplyOverrides, so compare them as such.
+			if ReleaseToID(&r) == dep {
 				if r.Installed != nil && !*r.Installed {
 					return &DependencyError{Release: release, Dependency: r}
 				}
@@ -3561,6 +4251,102 @@ func findChartDirectory(topLevelDir string) (string, error) {
 	return topLevelDir, errors.New("no Chart.yaml found")
 }
 
+// commandRequiresCluster reports whether the helmfile subcommand interacts with
+// the cluster. Offline commands (template, lint, build, etc.) return false.
+// Unknown commands default to true (safer).
+func commandRequiresCluster(helmfileCommand string) bool {
+	switch helmfileCommand {
+	case "diff", "apply", "sync", "destroy", "delete", "test", "status":
+		// Commands that interact with the cluster
+		return true
+	case "template", "lint", "build", "pull", "fetch", "write-values", "list", "show-dag", "deps", "repos", "cache", "init", "completion", "help", "version":
+		// Commands that work locally without cluster access
+		return false
+	default:
+		// For unknown commands, assume cluster access (safer default)
+		return true
+	}
+}
+
+// effectiveTemplateArgs resolves the extra template args to pass to helm rendering,
+// preferring the CLI flag over helmDefaults.templateArgs. Returns "" if neither
+// is set. Mirrors the precedence of DiffArgs (CLI wins over helmDefaults).
+func (st *HelmState) effectiveTemplateArgs(cliArgs string) string {
+	switch {
+	case cliArgs != "":
+		return cliArgs
+	case st.HelmDefaults.TemplateArgs != nil:
+		return strings.Join(st.HelmDefaults.TemplateArgs, " ")
+	}
+	return ""
+}
+
+// buildChartifyTemplateArgs builds the TemplateArgs string passed to chartify's
+// internal helm template invocation. It:
+//  1. Merges user-provided args (from --template-args or helmDefaults.templateArgs)
+//     into any args already present in chartifyOpts, before the connectivity
+//     injection so duplicates (e.g. --dry-run) are deduplicated by Contains checks.
+//  2. Injects --kubeconfig / --kube-context when the rendering needs cluster access.
+//  3. Auto-adds --dry-run=server for cluster-requiring commands (apply/sync/diff/...)
+//     unless --validate is set (Helm 4 mutual exclusion, issue #2355) or --dry-run is
+//     already present.
+//
+// Cluster access is needed when the command inherently requires it OR when the user
+// has explicitly opted into server-side templating by passing --dry-run in the
+// template args (issue #1833: enables lookup() for `helmfile template`).
+//
+// This is a pure function (no receiver state read except via params) so it can be
+// unit-tested directly. Keep it in sync with processChartification's only caller.
+func (st *HelmState) buildChartifyTemplateArgs(helmfileCommand, kubeContext string, validate bool, userTemplateArgs, existingTemplateArgs string) string {
+	templateArgs := existingTemplateArgs
+
+	// Step 1: merge user-provided args first so dedup checks below see them.
+	if userTemplateArgs != "" {
+		if templateArgs == "" {
+			templateArgs = strings.TrimSpace(userTemplateArgs)
+		} else {
+			templateArgs = strings.TrimSpace(templateArgs + " " + userTemplateArgs)
+		}
+	}
+
+	requiresCluster := commandRequiresCluster(helmfileCommand)
+
+	// Step 2 + 3: inject kube-connection flags and (for cluster commands) --dry-run=server.
+	needsKubeConnection := requiresCluster || strings.Contains(templateArgs, "--dry-run")
+	if !needsKubeConnection {
+		return templateArgs
+	}
+
+	var additionalArgs []string
+
+	// Add --kubeconfig if configured (Issue #2444)
+	if st.kubeconfig != "" && !strings.Contains(templateArgs, "--kubeconfig") {
+		additionalArgs = append(additionalArgs, "--kubeconfig", st.kubeconfig)
+	}
+
+	// Add --kube-context if configured (Issue #2309)
+	// Note: kube-context is independent of the validate/dry-run mutual exclusion
+	if kubeContext != "" && !strings.Contains(templateArgs, "--kube-context") {
+		additionalArgs = append(additionalArgs, "--kube-context", kubeContext)
+	}
+
+	// Add --dry-run=server for cluster-requiring commands when not already present.
+	// It is NOT auto-added for `helmfile template` (the user opts in explicitly via
+	// --template-args), to avoid surprising server-side connections.
+	// Issue #2355: In Helm 4, --validate and --dry-run are mutually exclusive flags.
+	if requiresCluster && !validate && !strings.Contains(templateArgs, "--dry-run") {
+		additionalArgs = append(additionalArgs, "--dry-run=server")
+	}
+
+	if len(additionalArgs) == 0 {
+		return templateArgs
+	}
+	if templateArgs == "" {
+		return strings.Join(additionalArgs, " ")
+	}
+	return templateArgs + " " + strings.Join(additionalArgs, " ")
+}
+
 // appendConnectionFlags append all the helm command-line flags related to K8s API including the kubecontext
 func (st *HelmState) appendConnectionFlags(flags []string, release *ReleaseSpec) []string {
 	kubeFlagAdds := st.kubeConnectionFlags(release)
@@ -3578,6 +4364,16 @@ func (st *HelmState) appendExtraDiffFlags(flags []string, opt *DiffOpts) []strin
 		flags = append(flags, argparser.CollectArgs(opt.DiffArgs)...)
 	case st.HelmDefaults.DiffArgs != nil:
 		flags = append(flags, argparser.CollectArgs(strings.Join(st.HelmDefaults.DiffArgs, " "))...)
+	}
+	// Append user-provided template args (e.g. --dry-run=server from --template-args
+	// or helmDefaults.templateArgs) so that helm lookup() also resolves during the
+	// helm-diff rendering phase of `helmfile apply`/`diff`. Issue #1833.
+	var cliTemplateArgs string
+	if opt != nil {
+		cliTemplateArgs = opt.TemplateArgs
+	}
+	if targs := st.effectiveTemplateArgs(cliTemplateArgs); targs != "" {
+		flags = append(flags, argparser.CollectArgs(targs)...)
 	}
 	return flags
 }
@@ -3639,12 +4435,22 @@ func (st *HelmState) appendEnableDNSFlags(flags []string, release *ReleaseSpec) 
 }
 
 // getKubeContext returns the effective kube-context for a release.
-// It follows the priority: release.KubeContext > environment.KubeContext > helmDefaults.KubeContext
+// It follows the priority: --kube-context (or the top-level kubeContext) > release.KubeContext >
+// environment.KubeContext > helmDefaults.KubeContext. The override comes first, as in ApplyOverrides.
 // Issue #2309: This is the single source of truth for kube-context resolution
 func (st *HelmState) getKubeContext(release *ReleaseSpec) string {
+	if st.OverrideKubeContext != "" {
+		return st.OverrideKubeContext
+	}
 	if release.KubeContext != "" {
 		return release.KubeContext
 	}
+	// st.Env.KubeContext is the resolved environment kubeContext: the environment's own, or the one
+	// inherited from a parent helmfile (inherits: [environments]), which st.Environments does not hold.
+	if st.Env.KubeContext != "" {
+		return st.Env.KubeContext
+	}
+	// Fallback for a state built without loadEnvValues (e.g. unit tests), where only the declaration is set.
 	if st.Environments[st.Env.Name].KubeContext != "" {
 		return st.Environments[st.Env.Name].KubeContext
 	}
@@ -3652,6 +4458,13 @@ func (st *HelmState) getKubeContext(release *ReleaseSpec) string {
 		return st.HelmDefaults.KubeContext
 	}
 	return ""
+}
+
+// DefaultKubeContext returns the kube-context used by releases that do not set their own
+// kubeContext: --kube-context (or the top-level kubeContext), then the environment's kubeContext,
+// then helmDefaults.kubeContext. It returns an empty string when none is set.
+func (st *HelmState) DefaultKubeContext() string {
+	return st.getKubeContext(&ReleaseSpec{})
 }
 
 func (st *HelmState) kubeConnectionFlags(release *ReleaseSpec) []string {
@@ -3745,8 +4558,7 @@ func (st *HelmState) timeoutFlags(release *ReleaseSpec, ops *SyncOpts) []string 
 }
 
 func (st *HelmState) flagsForUpgrade(helm helmexec.Interface, release *ReleaseSpec, workerIndex int, opt *SyncOpts) ([]string, []string, error) {
-	var flags []string
-	flags = st.appendChartVersionFlags(flags, release)
+	flags := st.chartVersionFlags(release)
 	flags = st.appendEnableDNSFlags(flags, release)
 
 	flags = st.appendWaitFlags(flags, helm, release, opt)
@@ -3783,12 +4595,37 @@ func (st *HelmState) flagsForUpgrade(helm helmexec.Interface, release *ReleaseSp
 		flags = append(flags, "--force-conflicts")
 	}
 
-	if release.RecreatePods != nil && *release.RecreatePods || release.RecreatePods == nil && st.HelmDefaults.RecreatePods {
+	recreatePodsEnabled := (release.RecreatePods != nil && *release.RecreatePods) || (release.RecreatePods == nil && st.HelmDefaults.RecreatePods)
+
+	// Helm 4 removed --recreate-pods (helm/helm#31023) and fails with "unknown flag".
+	// It has no replacement flag; Helm recommends a checksum annotation on the pod template.
+	switch {
+	case recreatePodsEnabled && helm.IsHelm4():
+		st.logger.Warnf("recreatePods is not supported by Helm 4, ignoring it for release %s", release.Name)
+	case recreatePodsEnabled:
 		flags = append(flags, "--recreate-pods")
 	}
 
-	if release.Atomic != nil && *release.Atomic || release.Atomic == nil && st.HelmDefaults.Atomic {
+	atomicEnabled := (release.Atomic != nil && *release.Atomic) || (release.Atomic == nil && st.HelmDefaults.Atomic)
+	rollbackOnFailureEnabled := (release.RollbackOnFailure != nil && *release.RollbackOnFailure) || (release.RollbackOnFailure == nil && st.HelmDefaults.RollbackOnFailure)
+
+	if atomicEnabled && rollbackOnFailureEnabled {
+		return nil, nil, fmt.Errorf("atomic and rollbackOnFailure are mutually exclusive (check both releases[].atomic/rollbackOnFailure and helmDefaults.atomic/rollbackOnFailure)")
+	}
+
+	// rollbackOnFailure maps to the Helm 4 --rollback-on-failure flag and is unsupported on older Helm.
+	if rollbackOnFailureEnabled && !helm.IsHelm4() {
+		return nil, nil, fmt.Errorf("rollbackOnFailure requires Helm 4 or greater (set via releases[].rollbackOnFailure or helmDefaults.rollbackOnFailure)")
+	}
+
+	// Helm 4 renamed --atomic to --rollback-on-failure; the former is deprecated (prints a warning)
+	// and slated for removal in Helm 5. Emit the new flag on Helm 4+ for both `atomic: true` and
+	// `rollbackOnFailure: true` so users migrate off it automatically; on older Helm, `atomic: true`
+	// still emits --atomic. See issue #2712.
+	if atomicEnabled && !helm.IsHelm4() {
 		flags = append(flags, "--atomic")
+	} else if atomicEnabled || rollbackOnFailureEnabled {
+		flags = append(flags, "--rollback-on-failure")
 	}
 
 	if release.CleanupOnFail != nil && *release.CleanupOnFail || release.CleanupOnFail == nil && st.HelmDefaults.CleanupOnFail {
@@ -3813,10 +4650,12 @@ func (st *HelmState) flagsForUpgrade(helm helmexec.Interface, release *ReleaseSp
 	postRenderer := ""
 	syncReleaseLabels := false
 	takeOwnership := false
+	serverSide := ""
 	if opt != nil {
 		postRenderer = opt.PostRenderer
 		syncReleaseLabels = opt.SyncReleaseLabels
 		takeOwnership = opt.TakeOwnership
+		serverSide = opt.ServerSide
 	}
 
 	flags = st.appendConnectionFlags(flags, release)
@@ -3855,9 +4694,16 @@ func (st *HelmState) flagsForUpgrade(helm helmexec.Interface, release *ReleaseSp
 	// append take-ownership flag
 	flags = st.appendTakeOwnershipFlagsForUpgrade(flags, helm, release, takeOwnership)
 
+	// append server-side flag
+	var ssErr error
+	flags, ssErr = st.appendServerSideFlagsForUpgrade(flags, helm, release, serverSide)
+	if ssErr != nil {
+		return nil, nil, ssErr
+	}
+
 	flags = st.appendExtraSyncFlags(flags, opt)
 
-	common, clean, err := st.namespaceAndValuesFlags(helm, release, workerIndex)
+	common, clean, err := st.namespaceAndValuesFlags(helm, release, workerIndex, false)
 	if err != nil {
 		return nil, clean, err
 	}
@@ -3865,8 +4711,7 @@ func (st *HelmState) flagsForUpgrade(helm helmexec.Interface, release *ReleaseSp
 }
 
 func (st *HelmState) flagsForTemplate(helm helmexec.Interface, release *ReleaseSpec, workerIndex int, opt *TemplateOpts) ([]string, []string, error) {
-	var flags []string
-	flags = st.appendChartVersionFlags(flags, release)
+	flags := st.chartVersionFlags(release)
 	flags = st.appendHelmXFlags(flags, release)
 	flags = st.appendEnableDNSFlags(flags, release)
 
@@ -3893,8 +4738,15 @@ func (st *HelmState) flagsForTemplate(helm helmexec.Interface, release *ReleaseS
 	flags = st.appendSkipSchemaValidationFlags(flags, release, skipSchemaValidation)
 	// Issue #2309: Add kube-context flags for helm template when using jsonPatches with --dry-run=server
 	flags = st.appendConnectionFlags(flags, release)
+	// Append user-provided template args (e.g. --dry-run=server from --template-args
+	// or helmDefaults.templateArgs)
+	if opt != nil {
+		if targs := st.effectiveTemplateArgs(opt.TemplateArgs); targs != "" {
+			flags = append(flags, argparser.CollectArgs(targs)...)
+		}
+	}
 
-	common, files, err := st.namespaceAndValuesFlags(helm, release, workerIndex)
+	common, files, err := st.namespaceAndValuesFlags(helm, release, workerIndex, false)
 	if err != nil {
 		return nil, files, err
 	}
@@ -3909,8 +4761,7 @@ func (st *HelmState) flagsForDiff(helm helmexec.Interface, release *ReleaseSpec,
 	} else {
 		pluginsDir = cliv4.New().PluginsDirectory
 	}
-	var flags []string
-	flags = st.appendChartVersionFlags(flags, release)
+	flags := st.chartVersionFlags(release)
 	flags = st.appendEnableDNSFlags(flags, release)
 
 	disableOpenAPIValidation := false
@@ -3959,9 +4810,9 @@ func (st *HelmState) flagsForDiff(helm helmexec.Interface, release *ReleaseSpec,
 			kubeVersionForDiff = st.KubeVersion
 		}
 	} else {
-		// Pass auto-detected version (default behavior)
+		// Pass auto-detected version (default behavior) unless the release sets its own kubeVersion
 		kubeVersionForDiff = ""
-		if opt != nil && opt.DetectedKubeVersion != "" {
+		if release.KubeVersion == "" && opt != nil && opt.DetectedKubeVersion != "" {
 			kubeVersionForDiff = opt.DetectedKubeVersion
 		}
 	}
@@ -4039,8 +4890,10 @@ func (st *HelmState) flagsForDiff(helm helmexec.Interface, release *ReleaseSpec,
 	}
 
 	takeOwnership := false
+	serverSide := ""
 	if opt != nil {
 		takeOwnership = opt.TakeOwnership
+		serverSide = opt.ServerSide
 	}
 
 	flags, err = st.appendTakeOwnershipFlagsForDiff(flags, release, takeOwnership, pluginsDir)
@@ -4048,7 +4901,13 @@ func (st *HelmState) flagsForDiff(helm helmexec.Interface, release *ReleaseSpec,
 		return nil, nil, err
 	}
 
-	common, files, err := st.namespaceAndValuesFlags(helm, release, workerIndex)
+	// append server-side flag
+	flags, err = st.appendServerSideFlagsForDiff(flags, helm, release, serverSide, pluginsDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	common, files, err := st.namespaceAndValuesFlags(helm, release, workerIndex, opt != nil && opt.ExcludeSecrets)
 	if err != nil {
 		return nil, files, err
 	}
@@ -4064,7 +4923,7 @@ func (st *HelmState) appendTakeOwnershipFlagsForDiff(flags []string, release *Re
 		isAppendTakeOwnership = true
 	case takeOwnership:
 		isAppendTakeOwnership = true
-	case st.HelmDefaults.TakeOwnership != nil && *st.HelmDefaults.TakeOwnership:
+	case release.TakeOwnership == nil && st.HelmDefaults.TakeOwnership != nil && *st.HelmDefaults.TakeOwnership:
 		isAppendTakeOwnership = true
 	}
 	if isAppendTakeOwnership {
@@ -4082,7 +4941,29 @@ func (st *HelmState) appendTakeOwnershipFlagsForDiff(flags []string, release *Re
 	return flags, nil
 }
 
-func (st *HelmState) appendChartVersionFlags(flags []string, release *ReleaseSpec) []string {
+// appendServerSideFlagsForDiff appends the helm 4 --server-side flag for helm-diff.
+// It requires helm-diff plugin version v3.15.10 or later.
+func (st *HelmState) appendServerSideFlagsForDiff(flags []string, helm helmexec.Interface, release *ReleaseSpec, serverSide string, pluginsDir string) ([]string, error) {
+	if helm.IsHelm4() {
+		value := st.resolveServerSideValue(release, serverSide)
+		if value != "" {
+			diffVersion, err := helmexec.GetPluginVersion("diff", pluginsDir)
+			if err != nil {
+				return flags, err
+			}
+			minVersion, _ := semver.NewVersion("v3.15.10")
+
+			if diffVersion.LessThan(minVersion) {
+				return flags, fmt.Errorf("server-side is not supported by helm-diff plugin version %s, please use at least v3.15.10", diffVersion)
+			}
+		}
+	}
+
+	return st.appendServerSideFlagsForUpgrade(flags, helm, release, serverSide)
+}
+
+func (st *HelmState) chartVersionFlags(release *ReleaseSpec) []string {
+	var flags []string
 	version := release.Version
 	// Strip OCI digest from version (digest is handled in chart URL, not --version flag)
 	if idx := strings.Index(version, "@"); idx >= 0 {
@@ -4099,6 +4980,12 @@ func (st *HelmState) appendChartVersionFlags(flags []string, release *ReleaseSpe
 	return flags
 }
 
+// chartOCIFlags returns the registry transport flags for an OCI release's
+// repository: --plain-http, the TLS options, and --registry-config. It
+// deliberately omits --verify and --keyring. Both callers, getOCIChart and the
+// OCI constraint resolver, append them through appendVerifyFlags and
+// appendKeyringFlags so the release's own verify/keyring take precedence over
+// the repository's, as flagsForUpgrade does for non-OCI charts.
 func (st *HelmState) chartOCIFlags(r *ReleaseSpec) []string {
 	flags := []string{}
 	repo, _ := st.GetRepositoryAndNameFromChartName(r.Chart)
@@ -4116,12 +5003,6 @@ func (st *HelmState) chartOCIFlags(r *ReleaseSpec) []string {
 			if repo.CertFile != "" && repo.KeyFile != "" {
 				flags = append(flags, "--cert-file", repo.CertFile, "--key-file", repo.KeyFile)
 			}
-		}
-		if repo.Verify {
-			flags = append(flags, "--verify")
-		}
-		if repo.Keyring != "" {
-			flags = append(flags, "--keyring", repo.Keyring)
 		}
 		if repo.RegistryConfig != "" {
 			flags = append(flags, "--registry-config", repo.RegistryConfig)
@@ -4182,12 +5063,15 @@ func (st *HelmState) isDevelopment(release *ReleaseSpec) bool {
 }
 
 func (st *HelmState) flagsForLint(helm helmexec.Interface, release *ReleaseSpec, workerIndex int) ([]string, []string, error) {
-	flags, files, err := st.namespaceAndValuesFlags(helm, release, workerIndex)
+	flags, files, err := st.namespaceAndValuesFlags(helm, release, workerIndex, false)
 	if err != nil {
 		return nil, files, err
 	}
 
-	return st.appendHelmXFlags(flags, release), files, nil
+	flags = st.appendHelmXFlags(flags, release)
+	flags = st.appendSkipSchemaValidationFlags(flags, release, false)
+
+	return flags, files, nil
 }
 
 func (st *HelmState) newReleaseTemplateData(release *ReleaseSpec) releaseTemplateData {
@@ -4197,15 +5081,117 @@ func (st *HelmState) newReleaseTemplateData(release *ReleaseSpec) releaseTemplat
 	return templateData
 }
 
-func (st *HelmState) newReleaseTemplateFuncMap(dir string) template.FuncMap {
-	r := tmpl.NewFileRenderer(st.fs, dir, nil)
-
-	return r.Context.CreateFuncMap()
+func (st *HelmState) mergedReleaseTemplateData(release *ReleaseSpec) (releaseTemplateData, error) {
+	releaseValues, err := st.resolveReleaseValues(release)
+	if err != nil {
+		return releaseTemplateData{}, err
+	}
+	mergedVals := maputil.MergeMaps(st.Values(), releaseValues)
+	return st.createReleaseTemplateData(release, mergedVals), nil
 }
 
-func (st *HelmState) RenderReleaseValuesFileToBytes(release *ReleaseSpec, path string) ([]byte, error) {
-	templateData := st.newReleaseTemplateData(release)
+// valsEvaluator returns the vals evaluator to use when rendering values.
+// When excludeSecrets is true, `secretref+...` entries are left unresolved so
+// that secret values never reach temporary values files or diff command lines
+// while diffing without --show-secrets. It falls back to the regular evaluator
+// when no ExcludeSecret runtime is wired (e.g. in tests that don't exercise
+// secret exclusion). See https://github.com/helmfile/helmfile/issues/2738
+func (st *HelmState) valsEvaluator(excludeSecrets bool) vals.Evaluator {
+	if excludeSecrets && st.valsExcludeSecretRuntime != nil {
+		return st.valsExcludeSecretRuntime
+	}
+	return st.valsRuntime
+}
 
+// prepareReleaseValuesEntries normalizes release.Values path entries (applying ValuesPathPrefix)
+// and evaluates any vals ref+ secrets, returning the fully-rendered values slice ready for processing.
+// When excludeSecrets is true, `secretref+...` entries are left unresolved so
+// that secret values don't leak into temporary values files.
+// See https://github.com/helmfile/helmfile/issues/2738
+func (st *HelmState) prepareReleaseValuesEntries(release *ReleaseSpec, excludeSecrets bool) ([]any, error) {
+	values := []any{}
+	for _, v := range release.Values {
+		switch typedValue := v.(type) {
+		case string:
+			path := st.storage().normalizePath(release.ValuesPathPrefix + typedValue)
+			values = append(values, path)
+		default:
+			values = append(values, typedValue)
+		}
+	}
+
+	valuesMapSecretsRendered, err := st.valsEvaluator(excludeSecrets).Eval(map[string]any{"values": values})
+	if err != nil {
+		return nil, err
+	}
+
+	valuesSecretsRendered, ok := valuesMapSecretsRendered["values"].([]any)
+	if !ok {
+		return nil, fmt.Errorf("failed to render values in %s for release %s: type %T isn't supported", st.FilePath, release.Name, valuesMapSecretsRendered["values"])
+	}
+
+	return valuesSecretsRendered, nil
+}
+
+func (st *HelmState) resolveReleaseValues(release *ReleaseSpec) (map[string]any, error) {
+	merged := map[string]any{}
+
+	valuesSecretsRendered, err := st.prepareReleaseValuesEntries(release, false)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, v := range valuesSecretsRendered {
+		switch typedValue := v.(type) {
+		case string:
+			paths, skip, err := st.storage().resolveFile(st.getReleaseMissingFileHandler(release), "values", typedValue, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
+			if err != nil {
+				return nil, err
+			}
+			if skip {
+				continue
+			}
+			if len(paths) > 1 {
+				return nil, fmt.Errorf("glob patterns in release values are not supported for template data resolution: value=%q, resolvedPaths=%v", typedValue, paths)
+			}
+			path := paths[0]
+
+			yamlBytes, err := st.RenderReleaseValuesFileToBytes(release, path)
+			if err != nil {
+				return nil, fmt.Errorf("failed to render values file \"%s\": %w", typedValue, err)
+			}
+
+			var rawVals map[string]any
+			if err := yaml.Unmarshal(yamlBytes, &rawVals); err != nil {
+				return nil, fmt.Errorf("failed to parse values file \"%s\": %w", typedValue, err)
+			}
+
+			// Normalize nested keys: yaml v2 may produce map[any]any for nested maps.
+			// CastKeysToStrings recurses through both map[any]any and map[string]any so it is
+			// safe to call even when yaml v3 is in use and keys are already strings.
+			normalizedVals, err := maputil.CastKeysToStrings(rawVals)
+			if err != nil {
+				return nil, fmt.Errorf("failed to normalize keys in values file \"%s\": %w", typedValue, err)
+			}
+
+			merged = maputil.MergeMaps(merged, normalizedVals)
+		case map[any]any:
+			strMap, err := maputil.CastKeysToStrings(typedValue)
+			if err != nil {
+				return nil, err
+			}
+			merged = maputil.MergeMaps(merged, strMap)
+		case map[string]any:
+			merged = maputil.MergeMaps(merged, typedValue)
+		default:
+			return nil, fmt.Errorf("unexpected type of value in release values: value=%v, type=%T", typedValue, typedValue)
+		}
+	}
+
+	return merged, nil
+}
+
+func (st *HelmState) renderValuesFileToBytesWithData(path string, templateData releaseTemplateData, excludeSecrets bool) ([]byte, error) {
 	r := tmpl.NewFileRenderer(st.fs, filepath.Dir(path), templateData)
 	rawBytes, err := r.RenderToBytes(path)
 	if err != nil {
@@ -4225,7 +5211,7 @@ func (st *HelmState) RenderReleaseValuesFileToBytes(release *ReleaseSpec, path s
 			return nil, err
 		}
 
-		parsedYaml, err := st.valsRuntime.Eval(rawYaml)
+		parsedYaml, err := st.valsEvaluator(excludeSecrets).Eval(rawYaml)
 		if err != nil {
 			return nil, err
 		}
@@ -4234,6 +5220,27 @@ func (st *HelmState) RenderReleaseValuesFileToBytes(release *ReleaseSpec, path s
 	}
 
 	return rawBytes, nil
+}
+
+func (st *HelmState) generateTemporaryReleaseValuesFilesWithData(release *ReleaseSpec, values []any, getTemplateData func() (releaseTemplateData, error)) ([]string, error) {
+	return st.generateTemporaryReleaseValuesFilesCore(release, values, func(path string) ([]byte, error) {
+		templateData, err := getTemplateData()
+		if err != nil {
+			return nil, err
+		}
+		return st.renderValuesFileToBytesWithData(path, templateData, false)
+	})
+}
+
+func (st *HelmState) newReleaseTemplateFuncMap(dir string) template.FuncMap {
+	r := tmpl.NewFileRenderer(st.fs, dir, nil)
+
+	return r.Context.CreateFuncMap()
+}
+
+func (st *HelmState) RenderReleaseValuesFileToBytes(release *ReleaseSpec, path string) ([]byte, error) {
+	templateData := st.newReleaseTemplateData(release)
+	return st.renderValuesFileToBytesWithData(path, templateData, false)
 }
 
 func (st *HelmState) storage() *Storage {
@@ -4306,6 +5313,65 @@ func (st *HelmState) removeFiles(files []string) {
 	}
 }
 
+// addChartifyTempDir records a chartify output directory for deferred cleanup.
+// The directory is removed by CleanupChartifyTempDirs after all helm operations
+// have completed, since the chartified chart may still be in use. See issue #1799.
+func (st *HelmState) addChartifyTempDir(dir string) {
+	if st.chartifyTempDirs == nil {
+		st.chartifyTempDirs = &chartifyTempDirTracker{}
+	}
+	st.chartifyTempDirs.mu.Lock()
+	defer st.chartifyTempDirs.mu.Unlock()
+	st.chartifyTempDirs.dirs = append(st.chartifyTempDirs.dirs, dir)
+}
+
+// CleanupChartifyTempDirs removes all chartify output directories tracked via
+// addChartifyTempDir. It should be called after all helm operations complete.
+// See issue #1799.
+func (st *HelmState) CleanupChartifyTempDirs() {
+	if st.chartifyTempDirs == nil {
+		return
+	}
+
+	st.chartifyTempDirs.mu.Lock()
+	dirs := st.chartifyTempDirs.dirs
+	st.chartifyTempDirs.dirs = nil
+	st.chartifyTempDirs.mu.Unlock()
+
+	seen := make(map[string]bool, len(dirs))
+	parents := make([]string, 0, len(dirs))
+
+	for _, dir := range dirs {
+		if dir == "" || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+
+		if err := st.fs.RemoveAll(dir); err != nil {
+			st.logger.Warnf("Removing chartify temp dir %s: %v", dir, err)
+		} else {
+			st.logger.Debugf("Removed chartify temp dir %s", dir)
+		}
+
+		// Collect the parent temp directory (e.g. /tmp/chartify<random>) for
+		// later removal. os.Remove only succeeds on empty directories, so we
+		// attempt it after all child directories have been removed.
+		parent := filepath.Dir(dir)
+		if parent != "" && parent != "/" && !seen[parent] {
+			seen[parent] = true
+			parents = append(parents, parent)
+		}
+	}
+
+	for _, parent := range parents {
+		if err := os.Remove(parent); err != nil {
+			st.logger.Debugf("Not removing parent temp dir %s: %v", parent, err)
+		} else {
+			st.logger.Debugf("Removed parent temp dir %s", parent)
+		}
+	}
+}
+
 func (c *MissingFileHandlerConfig) resolveFileOptions() []resolveFileOption {
 	if c == nil {
 		return []resolveFileOption{
@@ -4361,6 +5427,14 @@ func (st *HelmState) getMissingFileHandler() *string {
 }
 
 func (st *HelmState) generateTemporaryReleaseValuesFiles(release *ReleaseSpec, values []any) ([]string, error) {
+	return st.generateTemporaryReleaseValuesFilesCore(release, values, func(path string) ([]byte, error) {
+		return st.RenderReleaseValuesFileToBytes(release, path)
+	})
+}
+
+// generateTemporaryReleaseValuesFilesCore is the shared implementation for generating temporary values files.
+// renderStringValue is called for each string value entry after the file path has been resolved.
+func (st *HelmState) generateTemporaryReleaseValuesFilesCore(release *ReleaseSpec, values []any, renderStringValue func(path string) ([]byte, error)) ([]string, error) {
 	generatedFiles := []string{}
 
 	for _, value := range values {
@@ -4379,45 +5453,86 @@ func (st *HelmState) generateTemporaryReleaseValuesFiles(release *ReleaseSpec, v
 			}
 			path := paths[0]
 
-			yamlBytes, err := st.RenderReleaseValuesFileToBytes(release, path)
+			yamlBytes, err := renderStringValue(path)
 			if err != nil {
 				return generatedFiles, fmt.Errorf("failed to render values files \"%s\": %v", typedValue, err)
 			}
 
-			valfile, err := createTempValuesFile(release, yamlBytes)
+			if err := func() error {
+				valfile, err := createTempValuesFile(release, yamlBytes)
+				if err != nil {
+					return err
+				}
+				defer func() {
+					_ = valfile.Close()
+				}()
+
+				if _, err := valfile.Write(yamlBytes); err != nil {
+					return fmt.Errorf("failed to write %s: %v", valfile.Name(), err)
+				}
+
+				st.logger.Debugf("Successfully generated the value file from %s to %s", path, valfile.Name())
+
+				generatedFiles = append(generatedFiles, valfile.Name())
+
+				return nil
+			}(); err != nil {
+				return generatedFiles, err
+			}
+		case map[any]any:
+			strMap, err := maputil.CastKeysToStrings(typedValue)
 			if err != nil {
 				return generatedFiles, err
 			}
-			defer func() {
-				_ = valfile.Close()
-			}()
+			if err := func() error {
+				valfile, err := createTempValuesFile(release, strMap)
+				if err != nil {
+					return err
+				}
+				defer func() {
+					_ = valfile.Close()
+				}()
 
-			if _, err := valfile.Write(yamlBytes); err != nil {
-				return generatedFiles, fmt.Errorf("failed to write %s: %v", valfile.Name(), err)
-			}
+				encoder := yaml.NewEncoder(valfile)
+				defer func() {
+					_ = encoder.Close()
+				}()
 
-			st.logger.Debugf("Successfully generated the value file at %s. produced:\n%s", path, string(yamlBytes))
+				if err := encoder.Encode(strMap); err != nil {
+					return err
+				}
 
-			generatedFiles = append(generatedFiles, valfile.Name())
-		case map[any]any, map[string]any:
-			valfile, err := createTempValuesFile(release, typedValue)
-			if err != nil {
+				generatedFiles = append(generatedFiles, valfile.Name())
+
+				return nil
+			}(); err != nil {
 				return generatedFiles, err
 			}
-			defer func() {
-				_ = valfile.Close()
-			}()
+		case map[string]any:
+			if err := func() error {
+				valfile, err := createTempValuesFile(release, typedValue)
+				if err != nil {
+					return err
+				}
+				defer func() {
+					_ = valfile.Close()
+				}()
 
-			encoder := yaml.NewEncoder(valfile)
-			defer func() {
-				_ = encoder.Close()
-			}()
+				encoder := yaml.NewEncoder(valfile)
+				defer func() {
+					_ = encoder.Close()
+				}()
 
-			if err := encoder.Encode(typedValue); err != nil {
+				if err := encoder.Encode(typedValue); err != nil {
+					return err
+				}
+
+				generatedFiles = append(generatedFiles, valfile.Name())
+
+				return nil
+			}(); err != nil {
 				return generatedFiles, err
 			}
-
-			generatedFiles = append(generatedFiles, valfile.Name())
 		default:
 			return generatedFiles, fmt.Errorf("unexpected type of value: value=%v, type=%T", typedValue, typedValue)
 		}
@@ -4425,29 +5540,19 @@ func (st *HelmState) generateTemporaryReleaseValuesFiles(release *ReleaseSpec, v
 	return generatedFiles, nil
 }
 
-func (st *HelmState) generateVanillaValuesFiles(release *ReleaseSpec) ([]string, error) {
-	values := []any{}
-	for _, v := range release.Values {
-		switch typedValue := v.(type) {
-		case string:
-			path := st.storage().normalizePath(release.ValuesPathPrefix + typedValue)
-			values = append(values, path)
-		default:
-			values = append(values, v)
-		}
-	}
-
-	valuesMapSecretsRendered, err := st.valsRuntime.Eval(map[string]any{"values": values})
+func (st *HelmState) generateVanillaValuesFiles(release *ReleaseSpec, excludeSecrets bool) ([]string, error) {
+	valuesSecretsRendered, err := st.prepareReleaseValuesEntries(release, excludeSecrets)
 	if err != nil {
 		return nil, err
 	}
 
-	valuesSecretsRendered, ok := valuesMapSecretsRendered["values"].([]any)
-	if !ok {
-		return nil, fmt.Errorf("Failed to render values in %s for release %s: type %T isn't supported", st.FilePath, release.Name, valuesMapSecretsRendered["values"])
-	}
-
-	generatedFiles, err := st.generateTemporaryReleaseValuesFiles(release, valuesSecretsRendered)
+	// Same as generateTemporaryReleaseValuesFiles, but with the option to keep
+	// `secretref+...` entries unresolved (see issue #2738) so that secret
+	// values don't leak into temporary values files while diffing.
+	generatedFiles, err := st.generateTemporaryReleaseValuesFilesCore(release, valuesSecretsRendered, func(path string) ([]byte, error) {
+		templateData := st.newReleaseTemplateData(release)
+		return st.renderValuesFileToBytesWithData(path, templateData, excludeSecrets)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -4467,7 +5572,7 @@ func (st *HelmState) generateSecretValuesFiles(helm helmexec.Interface, release 
 
 		switch value := v.(type) {
 		case string:
-			paths, skip, err = st.storage().resolveFile(release.MissingFileHandler, "secrets", release.ValuesPathPrefix+value, st.MissingFileHandlerConfig.resolveFileOptions()...)
+			paths, skip, err = st.storage().resolveFile(release.MissingFileHandler, "secrets", release.ValuesPathPrefix+value, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
 			if err != nil {
 				return nil, err
 			}
@@ -4521,8 +5626,8 @@ func (st *HelmState) generateSecretValuesFiles(helm helmexec.Interface, release 
 	return generatedFiles, nil
 }
 
-func (st *HelmState) generateValuesFiles(helm helmexec.Interface, release *ReleaseSpec, workerIndex int) ([]string, error) {
-	valuesFiles, err := st.generateVanillaValuesFiles(release)
+func (st *HelmState) generateValuesFiles(helm helmexec.Interface, release *ReleaseSpec, workerIndex int, excludeSecrets bool) ([]string, error) {
+	valuesFiles, err := st.generateVanillaValuesFiles(release, excludeSecrets)
 	if err != nil {
 		return nil, err
 	}
@@ -4537,7 +5642,7 @@ func (st *HelmState) generateValuesFiles(helm helmexec.Interface, release *Relea
 	return files, nil
 }
 
-func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *ReleaseSpec, workerIndex int) ([]string, []string, error) {
+func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *ReleaseSpec, workerIndex int, excludeSecrets bool) ([]string, []string, error) {
 	flags := []string{}
 	if release.Namespace != "" {
 		flags = append(flags, "--namespace", release.Namespace)
@@ -4545,7 +5650,7 @@ func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *R
 
 	var files []string
 
-	generatedFiles, err := st.generateValuesFiles(helm, release, workerIndex)
+	generatedFiles, err := st.generateValuesFiles(helm, release, workerIndex, excludeSecrets)
 	if err != nil {
 		return nil, files, err
 	}
@@ -4557,7 +5662,7 @@ func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *R
 	}
 
 	if len(release.SetValues) > 0 {
-		setFlags, err := st.setFlags(release.SetValues)
+		setFlags, err := st.setFlags(release.SetValues, excludeSecrets)
 		if err != nil {
 			return nil, files, fmt.Errorf("Failed to render set value entry in %s for release %s: %v", st.FilePath, release.Name, err)
 		}
@@ -4566,7 +5671,7 @@ func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *R
 	}
 
 	if len(release.SetStringValues) > 0 {
-		setStringFlags, err := st.setStringFlags(release.SetStringValues)
+		setStringFlags, err := st.setStringFlags(release.SetStringValues, excludeSecrets)
 		if err != nil {
 			return nil, files, fmt.Errorf("Failed to render set string value entry in %s for release %s: %v", st.FilePath, release.Name, err)
 		}
@@ -4584,7 +5689,7 @@ func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *R
 		for _, set := range release.EnvValues {
 			value, isSet := os.LookupEnv(set.Value)
 			if isSet {
-				val = append(val, fmt.Sprintf("%s=%s", escape(set.Name), escape(value)))
+				val = append(val, fmt.Sprintf("%s=%s", escape(set.Name), escapeValue(value)))
 			} else {
 				errMsg := fmt.Sprintf("\t%s", set.Value)
 				envValErrs = append(envValErrs, errMsg)
@@ -4604,26 +5709,28 @@ func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *R
 	return flags, files, nil
 }
 
-func (st *HelmState) setFlags(setValues []SetValue) ([]string, error) {
+// setFlags generates the --set flags for helm. When excludeSecrets is true,
+// `secretref+...` entries are left unresolved (see issue #2738).
+func (st *HelmState) setFlags(setValues []SetValue, excludeSecrets bool) ([]string, error) {
 	var flags []string
 
 	for _, set := range setValues {
 		if set.Value != "" {
-			renderedValue, err := renderValsSecrets(st.valsRuntime, set.Value)
+			renderedValue, err := renderValsSecrets(st.valsEvaluator(excludeSecrets), set.Value)
 			if err != nil {
 				return nil, err
 			}
-			flags = append(flags, "--set", fmt.Sprintf("%s=%s", escape(set.Name), escape(renderedValue[0])))
+			flags = append(flags, "--set", fmt.Sprintf("%s=%s", escape(set.Name), escapeValue(renderedValue[0])))
 		} else if set.File != "" {
 			flags = append(flags, "--set-file", fmt.Sprintf("%s=%s", escape(set.Name), st.storage().normalizeSetFilePath(set.File, runtime.GOOS)))
 		} else if len(set.Values) > 0 {
-			renderedValues, err := renderValsSecrets(st.valsRuntime, set.Values...)
+			renderedValues, err := renderValsSecretsAny(st.valsEvaluator(excludeSecrets), set.Values)
 			if err != nil {
 				return nil, err
 			}
 			items := make([]string, len(renderedValues))
 			for i, raw := range renderedValues {
-				items[i] = escape(raw)
+				items[i] = escapeValue(raw)
 			}
 			v := strings.Join(items, ",")
 			flags = append(flags, "--set", fmt.Sprintf("%s={%s}", escape(set.Name), v))
@@ -4633,25 +5740,27 @@ func (st *HelmState) setFlags(setValues []SetValue) ([]string, error) {
 	return flags, nil
 }
 
-// setStringFlags is to generate the set-string flags for helm
-func (st *HelmState) setStringFlags(setValues []SetValue) ([]string, error) {
+// setStringFlags is to generate the set-string flags for helm. When
+// excludeSecrets is true, `secretref+...` entries are left unresolved (see
+// issue #2738).
+func (st *HelmState) setStringFlags(setValues []SetValue, excludeSecrets bool) ([]string, error) {
 	var flags []string
 
 	for _, set := range setValues {
 		if set.Value != "" {
-			renderedValue, err := renderValsSecrets(st.valsRuntime, set.Value)
+			renderedValue, err := renderValsSecrets(st.valsEvaluator(excludeSecrets), set.Value)
 			if err != nil {
 				return nil, err
 			}
-			flags = append(flags, "--set-string", fmt.Sprintf("%s=%s", escape(set.Name), escape(renderedValue[0])))
+			flags = append(flags, "--set-string", fmt.Sprintf("%s=%s", escape(set.Name), escapeValue(renderedValue[0])))
 		} else if len(set.Values) > 0 {
-			renderedValues, err := renderValsSecrets(st.valsRuntime, set.Values...)
+			renderedValues, err := renderValsSecretsAny(st.valsEvaluator(excludeSecrets), set.Values)
 			if err != nil {
 				return nil, err
 			}
 			items := make([]string, len(renderedValues))
 			for i, raw := range renderedValues {
-				items[i] = escape(raw)
+				items[i] = escapeValue(raw)
 			}
 			v := strings.Join(items, ",")
 			flags = append(flags, "--set-string", fmt.Sprintf("%s={%s}", escape(set.Name), v))
@@ -4675,10 +5784,47 @@ func renderValsSecrets(e vals.Evaluator, input ...string) ([]string, error) {
 			return nil, fmt.Errorf("type %T isn't supported", mapRendered["values"])
 		}
 
-		for i := 0; i < len(rendered); i++ {
+		for i := range rendered {
 			output[i] = fmt.Sprintf("%v", rendered[i])
 		}
 	}
+	return output, nil
+}
+
+// renderValsSecretsAny renders 'ref+.*' secrets in a slice of any-typed values.
+// Map values are serialized to JSON; string values are rendered via vals.
+func renderValsSecretsAny(e vals.Evaluator, input []any) ([]string, error) {
+	output := make([]string, len(input))
+	if len(input) == 0 {
+		return output, nil
+	}
+
+	strInputs := make([]string, 0, len(input))
+	strIndexMap := make([]int, 0, len(input))
+	for i, v := range input {
+		switch tv := v.(type) {
+		case string:
+			strInputs = append(strInputs, tv)
+			strIndexMap = append(strIndexMap, i)
+		default:
+			jsonBytes, err := json.Marshal(tv)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal set value at index %d: %w", i, err)
+			}
+			output[i] = string(jsonBytes)
+		}
+	}
+
+	if len(strInputs) > 0 {
+		rendered, err := renderValsSecrets(e, strInputs...)
+		if err != nil {
+			return nil, err
+		}
+		for idx, renderedIdx := range strIndexMap {
+			output[renderedIdx] = rendered[idx]
+		}
+	}
+
 	return output, nil
 }
 
@@ -4694,10 +5840,12 @@ func hideChartCredentials(chartCredentials string) (string, error) {
 	return modifiedURL, nil
 }
 
-// DisplayAffectedReleases logs the upgraded, deleted and in error releases
-func (ar *AffectedReleases) DisplayAffectedReleases(logger *zap.SugaredLogger) {
+// DisplayAffectedReleases logs the upgraded, deleted and in error releases.
+// Each section header is centered within a line of '=' characters whose width
+// matches the table below it. useColor controls whether the headers carry
+// the bold+blue style used for visual section breaks.
+func (ar *AffectedReleases) DisplayAffectedReleases(logger *zap.SugaredLogger, useColor bool) {
 	if len(ar.Upgraded) > 0 {
-		logger.Info("\nUPDATED RELEASES:")
 		tbl, _ := prettytable.NewTable(prettytable.Column{Header: "NAME"},
 			prettytable.Column{Header: "NAMESPACE", MinWidth: 6},
 			prettytable.Column{Header: "CHART", MinWidth: 6},
@@ -4716,10 +5864,11 @@ func (ar *AffectedReleases) DisplayAffectedReleases(logger *zap.SugaredLogger) {
 				logger.Warn("Could not add row, %v", err)
 			}
 		}
-		logger.Info(tbl.String())
+		tableStr := tbl.String()
+		logger.Infof("\n%s", kubedog.HeaderDividerCenteredStyled("Updated Releases", kubedog.TableVisualWidth(tableStr), useColor))
+		logger.Info(tableStr)
 	}
 	if len(ar.Reinstalled) > 0 {
-		logger.Info("\nREINSTALLED RELEASES:")
 		tbl, _ := prettytable.NewTable(prettytable.Column{Header: "NAME"},
 			prettytable.Column{Header: "NAMESPACE", MinWidth: 6},
 			prettytable.Column{Header: "CHART", MinWidth: 6},
@@ -4738,10 +5887,11 @@ func (ar *AffectedReleases) DisplayAffectedReleases(logger *zap.SugaredLogger) {
 				logger.Warn("Could not add row, %v", err)
 			}
 		}
-		logger.Info(tbl.String())
+		tableStr := tbl.String()
+		logger.Infof("\n%s", kubedog.HeaderDividerCenteredStyled("Reinstalled Releases", kubedog.TableVisualWidth(tableStr), useColor))
+		logger.Info(tableStr)
 	}
 	if len(ar.Deleted) > 0 {
-		logger.Info("\nDELETED RELEASES:")
 		tbl, _ := prettytable.NewTable(prettytable.Column{Header: "NAME"},
 			prettytable.Column{Header: "NAMESPACE", MinWidth: 6},
 			prettytable.Column{Header: "DURATION", AlignRight: true},
@@ -4753,10 +5903,11 @@ func (ar *AffectedReleases) DisplayAffectedReleases(logger *zap.SugaredLogger) {
 				logger.Warn("Could not add row, %v", err)
 			}
 		}
-		logger.Info(tbl.String())
+		tableStr := tbl.String()
+		logger.Infof("\n%s", kubedog.HeaderDividerCenteredStyled("Deleted Releases", kubedog.TableVisualWidth(tableStr), useColor))
+		logger.Info(tableStr)
 	}
 	if len(ar.Failed) > 0 {
-		logger.Info("\nFAILED RELEASES:")
 		tbl, _ := prettytable.NewTable(prettytable.Column{Header: "NAME"},
 			prettytable.Column{Header: "NAMESPACE", MinWidth: 6},
 			prettytable.Column{Header: "CHART", MinWidth: 6},
@@ -4770,10 +5921,11 @@ func (ar *AffectedReleases) DisplayAffectedReleases(logger *zap.SugaredLogger) {
 				logger.Warn("Could not add row, %v", err)
 			}
 		}
-		logger.Info(tbl.String())
+		tableStr := tbl.String()
+		logger.Infof("\n%s", kubedog.HeaderDividerCenteredStyled("Failed Releases", kubedog.TableVisualWidth(tableStr), useColor))
+		logger.Info(tableStr)
 	}
 	if len(ar.DeleteFailed) > 0 {
-		logger.Info("\nFAILED TO DELETE RELEASES:")
 		tbl, _ := prettytable.NewTable(prettytable.Column{Header: "NAME"},
 			prettytable.Column{Header: "NAMESPACE", MinWidth: 6},
 			prettytable.Column{Header: "DURATION", AlignRight: true},
@@ -4785,7 +5937,9 @@ func (ar *AffectedReleases) DisplayAffectedReleases(logger *zap.SugaredLogger) {
 				logger.Warn("Could not add row, %v", err)
 			}
 		}
-		logger.Info(tbl.String())
+		tableStr := tbl.String()
+		logger.Infof("\n%s", kubedog.HeaderDividerCenteredStyled("Failed to Delete Releases", kubedog.TableVisualWidth(tableStr), useColor))
+		logger.Info(tableStr)
 	}
 }
 
@@ -4795,6 +5949,12 @@ func escape(value string) string {
 	return strings.ReplaceAll(intermediate, ",", "\\,")
 }
 
+// escapeValue escapes a --set value. Helm's parser also treats a backslash as an
+// escape, so it is doubled first and escape then adds its own.
+func escapeValue(value string) string {
+	return escape(strings.ReplaceAll(value, "\\", "\\\\"))
+}
+
 // MarshalYAML will ensure we correctly marshal SubHelmfileSpec structure correctly so it can be unmarshalled at some
 // future time
 func (p SubHelmfileSpec) MarshalYAML() (any, error) {
@@ -4802,12 +5962,14 @@ func (p SubHelmfileSpec) MarshalYAML() (any, error) {
 		Path               string   `yaml:"path,omitempty"`
 		Selectors          []string `yaml:"selectors,omitempty"`
 		SelectorsInherited bool     `yaml:"selectorsInherited,omitempty"`
+		Inherits           []string `yaml:"inherits,omitempty"`
 		OverrideValues     []any    `yaml:"values,omitempty"`
 	}
 	return &SubHelmfileSpecTmp{
 		Path:               p.Path,
 		Selectors:          p.Selectors,
 		SelectorsInherited: p.SelectorsInherited,
+		Inherits:           p.Inherits,
 		OverrideValues:     p.Environment.OverrideValues,
 	}, nil
 }
@@ -4828,6 +5990,7 @@ func (hf *SubHelmfileSpec) UnmarshalYAML(unmarshal func(any) error) error {
 			Path               string   `yaml:"path"`
 			Selectors          []string `yaml:"selectors"`
 			SelectorsInherited bool     `yaml:"selectorsInherited"`
+			Inherits           []string `yaml:"inherits"`
 
 			Environment SubhelmfileEnvironmentSpec `yaml:",inline"`
 		}
@@ -4837,6 +6000,7 @@ func (hf *SubHelmfileSpec) UnmarshalYAML(unmarshal func(any) error) error {
 		hf.Path = subHelmfileSpecTmp.Path
 		hf.Selectors = subHelmfileSpecTmp.Selectors
 		hf.SelectorsInherited = subHelmfileSpecTmp.SelectorsInherited
+		hf.Inherits = subHelmfileSpecTmp.Inherits
 		hf.Environment = subHelmfileSpecTmp.Environment
 	}
 	// since we cannot make sur the "console" string can be red after the "path" we must check we don't have
@@ -4847,6 +6011,19 @@ func (hf *SubHelmfileSpec) UnmarshalYAML(unmarshal func(any) error) error {
 	// also exclude SelectorsInherited to true and explicit selectors
 	if hf.SelectorsInherited && len(hf.Selectors) > 0 {
 		return fmt.Errorf("you cannot use 'SelectorsInherited: true' along with and explicit selector for path: %v", hf.Path)
+	}
+	// inherits: only makes sense on a concrete sub-helmfile entry with a path;
+	// reject a map-form entry that sets inherits without a path, mirroring the
+	// selectors-without-path guard above.
+	if len(hf.Inherits) > 0 && hf.Path == "" {
+		return fmt.Errorf("found 'inherits' definition without path: %v", hf.Inherits)
+	}
+	// validate inherits: entries against the allowed set, failing fast on typos
+	// (an unknown key would otherwise silently do nothing)
+	for _, key := range hf.Inherits {
+		if !IsValidInherit(key) {
+			return fmt.Errorf("invalid inherits entry %q for path %q: allowed values are %v", key, hf.Path, AllowedInherits())
+		}
 	}
 	return nil
 }
@@ -5037,7 +6214,7 @@ func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, m
 		case string:
 			var values map[string]any
 
-			paths, skip, err := st.storage().resolveFile(missingFileHandler, "values", pathPrefix+t, st.MissingFileHandlerConfig.resolveFileOptions()...)
+			paths, skip, err := st.storage().resolveFile(missingFileHandler, "values", pathPrefix+t, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
 			if err != nil {
 				return nil, err
 			}
@@ -5113,6 +6290,38 @@ func (st *HelmState) addToChartCache(key ChartCacheKey, path string) {
 	downloadedChartsMutex.Lock()
 	defer downloadedChartsMutex.Unlock()
 	downloadedCharts[key] = path
+}
+
+// resetChartCacheForTest clears the global chart cache. For testing only.
+func resetChartCacheForTest() {
+	downloadedChartsMutex.Lock()
+	defer downloadedChartsMutex.Unlock()
+	downloadedCharts = make(map[ChartCacheKey]string)
+}
+
+// ociConstraintKey identifies one OCI constraint-resolution lookup: the
+// registry-qualified chart reference (without oci:// prefix, version tag, or
+// digest) plus the constraint string.
+type ociConstraintKey struct {
+	chartRef   string
+	constraint string
+}
+
+// resolvedOCIConstraints memoizes constraint -> concrete-version resolutions
+// for the lifetime of the process so that releases sharing the same OCI
+// chart+constraint trigger at most one `helm show chart` registry round-trip
+// per run, and consistently use one resolved version per chart+constraint
+// even if the registry would answer two concurrent workers differently. Only
+// successful resolutions are memoized — failures may be transient. Mirrors the
+// downloadedCharts pattern above.
+var resolvedOCIConstraints = make(map[ociConstraintKey]string)
+var resolvedOCIConstraintsMutex sync.RWMutex
+
+// resetResolvedOCIConstraintsForTest clears the resolution memo. For testing only.
+func resetResolvedOCIConstraintsForTest() {
+	resolvedOCIConstraintsMutex.Lock()
+	defer resolvedOCIConstraintsMutex.Unlock()
+	resolvedOCIConstraints = make(map[ociConstraintKey]string)
 }
 
 // isSharedCachePath returns true if the chartPath is within the shared cache directory.
@@ -5374,6 +6583,8 @@ func (st *HelmState) acquireExclusiveLock(result *chartLockResult, chartPath str
 
 // getOCIChart downloads or retrieves an OCI chart from cache.
 // Locks are acquired during download and released immediately after.
+// A per-chart+version mutex serializes downloads within the process so that
+// concurrent releases using the same OCI chart don't race (issue #768).
 func (st *HelmState) getOCIChart(release *ReleaseSpec, tempDir string, helm helmexec.Interface, opts ChartPrepareOptions) (*string, error) {
 	qualifiedChartName, chartName, chartVersion, err := st.getOCIQualifiedChartName(release)
 	if err != nil {
@@ -5384,13 +6595,29 @@ func (st *HelmState) getOCIChart(release *ReleaseSpec, tempDir string, helm helm
 		return nil, nil
 	}
 
-	// Check global chart cache first (in-memory cache)
-	// If found, another worker in this process already downloaded the chart.
-	// We don't need to acquire a lock - the tempDir won't be deleted until
-	// after helm operations complete (cleanup is deferred in withPreparedCharts).
+	// Resolve a semver constraint (e.g. "~1", "^2.0.0") to a concrete registry
+	// tag BEFORE deriving the on-disk cache key. Without this step the cache
+	// path is a function of the raw constraint string (safeVersionPath("~1")
+	// => "_1"), so a stale first-resolution is served indefinitely even after
+	// the registry publishes a newer matching tag. See issue #2766.
+	release, qualifiedChartName, chartVersion = st.applyOCIConstraintResolution(release, qualifiedChartName, chartVersion, helm, opts)
+
 	cacheKey := st.getChartCacheKey(release)
+
+	// Fast path: check in-process cache without acquiring any lock.
 	if cachedPath, exists := st.checkChartCache(cacheKey); exists && st.fs.DirectoryExistsAt(cachedPath) {
 		st.logger.Debugf("OCI chart %s:%s already downloaded, using cached version at %s", chartName, chartVersion, cachedPath)
+		return &cachedPath, nil
+	}
+
+	// Serialize downloads per chart+version within this process (issue #768).
+	downloadMu := st.getNamedRWMutex("chart-download:" + cacheKey.Chart + ":" + cacheKey.Version)
+	downloadMu.Lock()
+	defer downloadMu.Unlock()
+
+	// Double-check: another worker may have completed the download while we waited.
+	if cachedPath, exists := st.checkChartCache(cacheKey); exists && st.fs.DirectoryExistsAt(cachedPath) {
+		st.logger.Debugf("OCI chart %s:%s downloaded by another worker, using cached version at %s", chartName, chartVersion, cachedPath)
 		return &cachedPath, nil
 	}
 
@@ -5426,13 +6653,14 @@ func (st *HelmState) getOCIChart(release *ReleaseSpec, tempDir string, helm helm
 		}
 	}
 
-	// Download the chart
+	// Download the chart. chartOCIFlags carries only the transport flags; the
+	// release's verify/keyring take precedence over the repository's here.
 	flags := st.chartOCIFlags(release)
 	flags = st.appendVerifyFlags(flags, release)
 	flags = st.appendKeyringFlags(flags, release)
 	flags = st.appendChartDownloadFlags(flags, release)
 	// Use the clean chartVersion (without digest) from getOCIQualifiedChartName
-	// rather than appendChartVersionFlags which uses release.Version verbatim.
+	// rather than chartVersionFlags which uses release.Version verbatim.
 	// The digest is already embedded in qualifiedChartName.
 	// When a digest is present, omit --version: the digest is the authoritative
 	// content identifier, and passing both causes errors in some Helm versions.
@@ -5484,6 +6712,20 @@ func (st *HelmState) IsOCIChart(chart string) bool {
 	return repo.OCI
 }
 
+// isPrefetchEligibleChart returns true if chart unambiguously refers to a
+// remote source: an OCI reference, or a "repo/chart" string whose repo prefix
+// matches a configured `repositories:` entry. Used by PrepareCharts to decide
+// which shared chart keys are safe to force-download (see issue #2741) -
+// local chart paths conventionally shaped like "dir/chart" (e.g.
+// "charts/frontend") must not be mistaken for registry references.
+func (st *HelmState) isPrefetchEligibleChart(chart string) bool {
+	if strings.HasPrefix(chart, "oci://") {
+		return true
+	}
+	repo, _ := st.GetRepositoryAndNameFromChartName(chart)
+	return repo != nil
+}
+
 // NeedsRepoUpdate returns true if there are any repositories that require `helm repo update`.
 // OCI repositories don't need `helm repo update` as they use `helm registry login` instead.
 func (st *HelmState) NeedsRepoUpdate() bool {
@@ -5531,8 +6773,8 @@ func parseOCIChartRef(chartURL string) (baseURL, version, digest string) {
 //	"@sha256:abc"        → ("", "sha256:abc")
 //	""                   → ("", "")
 func parseVersionDigest(version string) (ver, digest string) {
-	if atIdx := strings.Index(version, "@"); atIdx >= 0 {
-		return version[:atIdx], version[atIdx+1:]
+	if before, after, ok := strings.Cut(version, "@"); ok {
+		return before, after
 	}
 	return version, ""
 }
@@ -5653,4 +6895,175 @@ func (st *HelmState) getOCIChartPath(tempDir string, release *ReleaseSpec, chart
 	pathElems = append(pathElems, qName...)
 	pathElems = append(pathElems, safeVersionPath(chartVersion))
 	return filepath.Join(pathElems...), nil
+}
+
+// applyOCIConstraintResolution resolves a semver constraint version (e.g.
+// "~1", "^2.0.0") for an OCI release to a concrete registry tag and returns
+// the (possibly updated) release, qualified chart name, and chart version for
+// the downstream cache-key, cache-path, and `--version` derivation in
+// getOCIChart.
+//
+// It is a no-op — returning its inputs unchanged — when resolution is skipped
+// (see skipOCIConstraintResolution), opted out, when the version is not a
+// constraint, or when resolution fails. Every failure mode therefore degrades
+// to the pre-fix constraint-keyed caching behavior instead of failing the
+// render. See issue #2766.
+func (st *HelmState) applyOCIConstraintResolution(release *ReleaseSpec, qualifiedChartName, chartVersion string, helm helmexec.Interface, opts ChartPrepareOptions) (*ReleaseSpec, string, string) {
+	if st.skipOCIConstraintResolution(release, opts) {
+		return release, qualifiedChartName, chartVersion
+	}
+	resolved, changed, err := st.resolveOCIConstraintVersion(release, helm, qualifiedChartName, chartVersion)
+	if err != nil {
+		st.logger.Warnf("resolving OCI version constraint %q for release %q failed: %v; falling back to unresolved constraint for cache key (a stale cache may be served)", chartVersion, release.Name, err)
+		return release, qualifiedChartName, chartVersion
+	}
+	if !changed {
+		return release, qualifiedChartName, chartVersion
+	}
+	st.logger.Debugf("resolved OCI version constraint %q for release %q to %q", chartVersion, release.Name, resolved)
+
+	// Rewrite the release copy so the downstream cache key, path template,
+	// and --version flag all agree on the resolved value.
+	releaseCopy := *release
+	releaseCopy.Version = resolved
+	resolvedRelease := &releaseCopy
+
+	// Recompute the qualified chart ref so its embedded `:<version>` tag
+	// (added by getOCIQualifiedChartName when version came from the
+	// `version:` field) also carries the resolved value; otherwise
+	// `helm chart pull` would receive `<repo>/<chart>:<constraint>` alongside
+	// a `--version <resolved>` flag, which is at best redundant and at worst
+	// rejected by future Helm versions.
+	requalified, _, requalifiedVersion, requalifyErr := st.getOCIQualifiedChartName(resolvedRelease)
+	if requalifyErr != nil {
+		// Should not happen: the release already parsed once above with the
+		// raw constraint. Fall back to the pre-fix behavior entirely (raw
+		// constraint in the cache key, ref, and --version flag) rather than
+		// a half-resolved mix of the two.
+		st.logger.Warnf("re-qualifying OCI chart name for release %q after version resolution failed: %v; using pre-resolution values", release.Name, requalifyErr)
+		return release, qualifiedChartName, chartVersion
+	}
+	return resolvedRelease, requalified, requalifiedVersion
+}
+
+// resolveOCIConstraintVersion resolves a semver constraint version (e.g. "~1",
+// "^2.0", "*") for an OCI release to the concrete registry tag that helm would
+// download. It runs `helm show chart <ref> --version <constraint> [flags]`
+// which returns the resolved chart's Chart.yaml; the returned Version is the
+// concrete tag helm picked. The returned bool indicates whether the effective
+// version actually changed (false when the input was already a pinned semver,
+// resolution is opted out, the release is not OCI-backed, or the helm
+// implementation does not expose the ShowChartWithFlags capability).
+// Successful resolutions are memoized per chart+constraint for the lifetime
+// of the process, so repeated lookups cost no additional registry round-trips.
+//
+// This is a helper for getOCIChart. Callers should tolerate errors: a failed
+// resolution shouldn't break rendering; it just falls back to the pre-fix
+// caching behavior (cache path derived from the raw constraint).
+func (st *HelmState) resolveOCIConstraintVersion(release *ReleaseSpec, helm helmexec.Interface, qualifiedChartName, chartVersion string) (string, bool, error) {
+	if !st.resolveOCIVersionsEnabled(release) {
+		return chartVersion, false, nil
+	}
+	// Nothing to resolve for empty version (helm treats it as "latest") or
+	// pinned semver — safeVersionPath is a no-op on those and the cache key is
+	// already unambiguous.
+	if chartVersion == "" || !isVersionConstraint(chartVersion) {
+		return chartVersion, false, nil
+	}
+	// Only OCI releases hit this code path via getOCIChart, but double-check
+	// so this helper is safe to call from other contexts too.
+	if !st.IsOCIChart(release.Chart) {
+		return chartVersion, false, nil
+	}
+	// Digest-pinned references bypass version resolution: the digest is the
+	// authoritative content identifier and helm ignores --version in that case.
+	if strings.Contains(qualifiedChartName, "@") {
+		return chartVersion, false, nil
+	}
+	// Type-assert to the optional ChartInspector capability so third-party
+	// implementations of helmexec.Interface that predate this feature keep
+	// compiling and simply fall back to the pre-fix caching behavior.
+	inspector, ok := helm.(helmexec.ChartInspector)
+	if !ok {
+		return chartVersion, false, nil
+	}
+
+	// Strip any :<version> tag that getOCIQualifiedChartName may have embedded
+	// in the ref, so `helm show chart` uses --version alone to resolve the
+	// constraint. `helm show chart oci://...:X --version Y` resolves Y against
+	// the registry regardless of X, but the ref without a tag matches the shape
+	// of a normal `helm pull` invocation and is what helm's own docs recommend
+	// for constraint resolution. parseOCIChartRef splits off any digest first,
+	// then the last tag colon after the last slash, preserving registry ports.
+	base, _, _ := parseOCIChartRef(qualifiedChartName)
+	ref := "oci://" + base
+
+	// One registry round-trip per chart+constraint per process. The flags
+	// above do not influence WHICH tag a constraint matches (they only govern
+	// TLS/verification/registry credentials), so the memo key can ignore them.
+	// Concurrent misses may still race and both hit the registry; last write
+	// wins, which is harmless.
+	memoKey := ociConstraintKey{chartRef: base, constraint: chartVersion}
+	resolvedOCIConstraintsMutex.RLock()
+	memoized, hit := resolvedOCIConstraints[memoKey]
+	resolvedOCIConstraintsMutex.RUnlock()
+	if hit {
+		return memoized, memoized != chartVersion, nil
+	}
+
+	flags := st.chartOCIFlags(release)
+	flags = st.appendVerifyFlags(flags, release)
+	flags = st.appendKeyringFlags(flags, release)
+	flags = st.appendChartDownloadFlags(flags, release)
+	// --devel is deliberately omitted: helm ignores it whenever --version is
+	// set, and --version is always passed here.
+	flags = append(flags, "--version", chartVersion)
+
+	metadata, err := inspector.ShowChartWithFlags(ref, flags...)
+	if err != nil {
+		return chartVersion, false, err
+	}
+	if metadata.Version == "" {
+		return chartVersion, false, fmt.Errorf("helm show chart %s --version %s returned an empty Chart.yaml version", ref, chartVersion)
+	}
+	resolvedOCIConstraintsMutex.Lock()
+	resolvedOCIConstraints[memoKey] = metadata.Version
+	resolvedOCIConstraintsMutex.Unlock()
+	if metadata.Version == chartVersion {
+		return chartVersion, false, nil
+	}
+	return metadata.Version, true, nil
+}
+
+// skipOCIConstraintResolution reports whether OCI constraint resolution
+// should be skipped for this release, falling back to the constraint-keyed
+// cache path (the pre-fix behavior, which reuses whatever the previous
+// resolution cached). Resolution costs one `helm show chart` registry
+// round-trip per constraint-versioned OCI release; honoring --skip-refresh
+// (CLI flag, per-release skipRefresh, or helmDefaults.skipRefresh) keeps
+// offline and cache-only workflows free of network attempts. Precedence
+// mirrors the other skipRefresh consumers in prepareChartForRelease: the CLI
+// flag forces skipping, then an explicit per-release value, then
+// helmDefaults.
+func (st *HelmState) skipOCIConstraintResolution(release *ReleaseSpec, opts ChartPrepareOptions) bool {
+	if opts.SkipRefresh {
+		return true
+	}
+	if release.SkipRefresh != nil {
+		return *release.SkipRefresh
+	}
+	return st.HelmDefaults.SkipRefresh
+}
+
+// resolveOCIVersionsEnabled reports whether OCI constraint resolution is
+// enabled for this release. Per-release setting wins over helmDefaults; both
+// default to true (the fix is on unless explicitly opted out).
+func (st *HelmState) resolveOCIVersionsEnabled(release *ReleaseSpec) bool {
+	if release.ResolveOCIVersions != nil {
+		return *release.ResolveOCIVersions
+	}
+	if st.HelmDefaults.ResolveOCIVersions != nil {
+		return *st.HelmDefaults.ResolveOCIVersions
+	}
+	return true
 }

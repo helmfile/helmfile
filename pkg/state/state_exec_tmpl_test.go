@@ -5,8 +5,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-test/deep"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/helmfile/helmfile/pkg/environment"
@@ -71,6 +74,7 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				Name:              "app-dev",
 				Namespace:         "dev",
 				Labels:            map[string]string{"id": "app"},
+				ConditionTemplate: func(i string) *string { return &i }(`{{ eq .Release.Labels.id "app" | ternary "true" "false" }}`),
 				InstalledTemplate: func(i string) *string { return &i }(`{{ eq .Release.Labels.id "app" | ternary "true" "false" }}`),
 				VerifyTemplate:    func(i string) *string { return &i }(`{{ true }}`),
 				Verify:            func(i bool) *bool { return &i }(false),
@@ -81,9 +85,41 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				Name:      "app-dev",
 				Namespace: "dev",
 				Labels:    map[string]string{"id": "app"},
+				Condition: "true",
 				Installed: func(i bool) *bool { return &i }(true),
 				Verify:    func(i bool) *bool { return &i }(true),
 				Wait:      func(i bool) *bool { return &i }(false),
+			},
+		},
+		{
+			name: "Condition template renders false",
+			input: ReleaseSpec{
+				Chart:             "test-chart",
+				Name:              "app-dev",
+				Namespace:         "dev",
+				ConditionTemplate: func(i string) *string { return &i }(`{{ false }}`),
+			},
+			want: ReleaseSpec{
+				Chart:     "test-chart",
+				Name:      "app-dev",
+				Namespace: "dev",
+				Condition: "false",
+			},
+		},
+		{
+			name: "Condition template takes precedence over condition",
+			input: ReleaseSpec{
+				Chart:             "test-chart",
+				Name:              "app-dev",
+				Namespace:         "dev",
+				Condition:         "foo.enabled",
+				ConditionTemplate: func(i string) *string { return &i }(`{{ true }}`),
+			},
+			want: ReleaseSpec{
+				Chart:     "test-chart",
+				Name:      "app-dev",
+				Namespace: "dev",
+				Condition: "true",
 			},
 		},
 		{
@@ -96,7 +132,7 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				SetValuesTemplate: []SetValue{
 					{Name: "val1", Value: "{{ .Release.Name }}-val1"},
 					{Name: "val2", File: "{{ .Release.Name }}.yml"},
-					{Name: "val3", Values: []string{"{{ .Release.Name }}-val2", "{{ .Release.Name }}-val3"}},
+					{Name: "val3", Values: []any{"{{ .Release.Name }}-val2", "{{ .Release.Name }}-val3"}},
 					{Name: "val4", Value: "{{ .Release.Chart }}-{{ .Release.ChartVersion}}"},
 				},
 			},
@@ -108,7 +144,7 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				SetValues: []SetValue{
 					{Name: "val1", Value: "test-app-val1"},
 					{Name: "val2", File: "test-app.yml"},
-					{Name: "val3", Values: []string{"test-app-val2", "test-app-val3"}},
+					{Name: "val3", Values: []any{"test-app-val2", "test-app-val3"}},
 					{Name: "val4", Value: "test-charts/chart-1.5"},
 				},
 			},
@@ -175,16 +211,14 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				fs: &filesystem.FileSystem{
 					Glob: func(s string) ([]string, error) { return nil, nil }},
 				basePath: ".",
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: HelmSpec{
-						KubeContext: "test_context",
-					},
-					Env:               environment.Environment{Name: "test_env"},
-					OverrideNamespace: "test-namespace_",
-					Repositories:      nil,
-					Releases: []ReleaseSpec{
-						tt.input,
-					},
+				HelmDefaults: HelmSpec{
+					KubeContext: "test_context",
+				},
+				Env:               environment.Environment{Name: "test_env"},
+				OverrideNamespace: "test-namespace_",
+				Repositories:      nil,
+				Releases: []ReleaseSpec{
+					tt.input,
 				},
 				RenderedValues: map[string]any{},
 			}
@@ -236,6 +270,71 @@ func TestHelmState_executeTemplates(t *testing.T) {
 					boolPtrToString(tt.want.Wait), boolPtrToString(actual.Wait),
 				)
 			}
+			if !reflect.DeepEqual(actual.Condition, tt.want.Condition) {
+				t.Errorf("expected Condition %+v, got %+v", tt.want.Condition, actual.Condition)
+			}
+			if actual.ConditionTemplate != nil {
+				t.Errorf("expected ConditionTemplate to be nil, got %q", *actual.ConditionTemplate)
+			}
+		})
+	}
+}
+
+func TestHelmState_executeTemplatesTrackLogsIntervalValidation(t *testing.T) {
+	tests := []struct {
+		name     string
+		interval time.Duration
+		wantErr  string
+	}{
+		{
+			name:     "minimum 1s is valid",
+			interval: time.Second,
+		},
+		{
+			name:     "above minimum is valid",
+			interval: 5 * time.Second,
+		},
+		{
+			name:     "below minimum is rejected",
+			interval: 500 * time.Millisecond,
+			wantErr:  `release "foo": trackLogsInterval must be at least 1s, got: 500ms`,
+		},
+		{
+			name:     "zero is rejected",
+			interval: 0,
+			wantErr:  `release "foo": trackLogsInterval must be at least 1s, got: 0s`,
+		},
+		{
+			name:     "negative is rejected",
+			interval: -time.Second,
+			wantErr:  `release "foo": trackLogsInterval must be at least 1s, got: -1s`,
+		},
+	}
+
+	for i := range tests {
+		tt := tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			interval := tt.interval
+			st := &HelmState{
+				fs:       &filesystem.FileSystem{Glob: func(s string) ([]string, error) { return nil, nil }},
+				basePath: ".",
+				Env:      environment.Environment{Name: "test_env"},
+				Releases: []ReleaseSpec{
+					{
+						Name:              "foo",
+						Chart:             "incubator/raw",
+						TrackLogsInterval: &interval,
+					},
+				},
+				RenderedValues: map[string]any{},
+			}
+
+			_, err := st.ExecuteTemplates()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
 }
@@ -256,13 +355,23 @@ func TestHelmState_recursiveRefsTemplates(t *testing.T) {
 			},
 		},
 		{
-			name: "Has unresolvable boolean templates",
+			name: "Has unresolvable wait templates",
 			input: ReleaseSpec{
 				Name:         "app-dev",
 				Chart:        "test-charts/app",
 				Verify:       nil,
 				Namespace:    "dev",
 				WaitTemplate: func(i string) *string { return &i }("hi"),
+			},
+		},
+		{
+			name: "Has unresolvable condition template",
+			input: ReleaseSpec{
+				Name:              "app-dev",
+				Chart:             "test-charts/app",
+				Verify:            nil,
+				Namespace:         "dev",
+				ConditionTemplate: func(i string) *string { return &i }(`{{ "maybe" }}`),
 			},
 		},
 	}
@@ -275,16 +384,14 @@ func TestHelmState_recursiveRefsTemplates(t *testing.T) {
 				fs: &filesystem.FileSystem{
 					Glob: func(s string) ([]string, error) { return nil, nil },
 				},
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: HelmSpec{
-						KubeContext: "test_context",
-					},
-					Env:               environment.Environment{Name: "test_env"},
-					OverrideNamespace: "test-namespace_",
-					Repositories:      nil,
-					Releases: []ReleaseSpec{
-						tt.input,
-					},
+				HelmDefaults: HelmSpec{
+					KubeContext: "test_context",
+				},
+				Env:               environment.Environment{Name: "test_env"},
+				OverrideNamespace: "test-namespace_",
+				Repositories:      nil,
+				Releases: []ReleaseSpec{
+					tt.input,
 				},
 				RenderedValues: map[string]any{},
 			}
@@ -362,9 +469,7 @@ func TestApplyDefaultInherit(t *testing.T) {
 		tt := tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			st := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					DefaultInherit: tt.defaultInherit,
-				},
+				DefaultInherit: tt.defaultInherit,
 			}
 			got := st.applyDefaultInherit(tt.releaseInherit)
 			if len(got) != len(tt.want) {
@@ -390,31 +495,29 @@ func TestHelmState_executeTemplatesWithDefaultTemplates(t *testing.T) {
 			Glob: func(s string) ([]string, error) { return nil, nil },
 		},
 		basePath: ".",
-		ReleaseSetSpec: ReleaseSetSpec{
-			HelmDefaults: HelmSpec{
-				KubeContext: "test_context",
-			},
-			Env: environment.Environment{Name: "test_env"},
-			Templates: map[string]TemplateSpec{
-				"default": {
-					ReleaseSpec: ReleaseSpec{
-						Namespace: "default-ns",
-						Labels:    map[string]string{"managed": "true"},
-					},
+		HelmDefaults: HelmSpec{
+			KubeContext: "test_context",
+		},
+		Env: environment.Environment{Name: "test_env"},
+		Templates: map[string]TemplateSpec{
+			"default": {
+				ReleaseSpec: ReleaseSpec{
+					Namespace: "default-ns",
+					Labels:    map[string]string{"managed": "true"},
 				},
 			},
-			DefaultInherit: DefaultInherits{"default"},
-			Releases: []ReleaseSpec{
-				{
-					Name:  "app1",
-					Chart: "test-chart",
-				},
-				{
-					Name:  "app2",
-					Chart: "test-chart-2",
-					Inherit: Inherits{
-						{Template: "default", Except: []string{"labels"}},
-					},
+		},
+		DefaultInherit: DefaultInherits{"default"},
+		Releases: []ReleaseSpec{
+			{
+				Name:  "app1",
+				Chart: "test-chart",
+			},
+			{
+				Name:  "app2",
+				Chart: "test-chart-2",
+				Inherit: Inherits{
+					{Template: "default", Except: []string{"labels"}},
 				},
 			},
 		},
@@ -441,6 +544,65 @@ func TestHelmState_executeTemplatesWithDefaultTemplates(t *testing.T) {
 	if _, ok := app2.Labels["managed"]; ok {
 		t.Errorf("app2: expected labels to be excluded, but got %v", app2.Labels)
 	}
+}
+
+func TestHelmState_executeTemplatesInheritedPointerFields(t *testing.T) {
+	state := &HelmState{
+		logger: zap.NewNop().Sugar(),
+		fs: &filesystem.FileSystem{
+			Glob: func(s string) ([]string, error) { return nil, nil },
+		},
+		basePath: ".",
+		Env:      environment.Environment{Name: "test_env"},
+		Templates: map[string]TemplateSpec{
+			"default": {
+				ReleaseSpec: ReleaseSpec{
+					Chart:     "test-chart",
+					Wait:      new(false),
+					Installed: new(true),
+					Timeout:   new(600),
+				},
+			},
+		},
+		Releases: []ReleaseSpec{
+			{
+				Name:    "app1",
+				Wait:    new(true),
+				Timeout: new(60),
+				Inherit: Inherits{{Template: "default"}},
+			},
+			{
+				Name:    "app2",
+				Inherit: Inherits{{Template: "default"}},
+			},
+			{
+				Name:      "app3",
+				Installed: new(false),
+				Inherit:   Inherits{{Template: "default"}},
+			},
+		},
+		RenderedValues: map[string]any{},
+	}
+
+	r, err := state.ExecuteTemplates()
+	require.NoError(t, err)
+
+	app1 := r.Releases[0]
+	assert.True(t, *app1.Wait, "app1: wait")
+	assert.Equal(t, 60, *app1.Timeout, "app1: timeout")
+
+	// app1's values must not leak into the template and from there into app2.
+	app2 := r.Releases[1]
+	assert.False(t, *app2.Wait, "app2: wait")
+	assert.Equal(t, 600, *app2.Timeout, "app2: timeout")
+
+	app3 := r.Releases[2]
+	assert.False(t, *app3.Installed, "app3: installed")
+
+	tmpl := state.Templates["default"]
+	assert.False(t, *tmpl.Wait, "template: wait")
+	assert.True(t, *tmpl.Installed, "template: installed")
+	assert.Equal(t, 600, *tmpl.Timeout, "template: timeout")
 }
 
 func TestDefaultInherits_UnmarshalYAML(t *testing.T) {
@@ -501,6 +663,104 @@ func TestDefaultInherits_UnmarshalYAML(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestHelmState_executeTemplatesKubeContext(t *testing.T) {
+	tests := []struct {
+		name         string
+		override     string
+		helmDefaults string
+		environment  string
+		release      string
+		want         string
+		wantStored   string
+	}{
+		{
+			name:         "helmDefaults only",
+			helmDefaults: "default-context",
+			want:         "default-context",
+			wantStored:   "default-context",
+		},
+		{
+			name:         "environment over helmDefaults",
+			helmDefaults: "default-context",
+			environment:  "env-context",
+			want:         "env-context",
+			wantStored:   "env-context",
+		},
+		{
+			name:         "release over environment and helmDefaults",
+			helmDefaults: "default-context",
+			environment:  "env-context",
+			release:      "release-context",
+			want:         "release-context",
+			wantStored:   "release-context",
+		},
+		{
+			name:        "environment only",
+			environment: "env-context",
+			want:        "env-context",
+			wantStored:  "env-context",
+		},
+		{
+			name: "no kubeContext anywhere keeps the release field empty",
+		},
+		{
+			name:         "top-level kubeContext over helmDefaults",
+			override:     "top-context",
+			helmDefaults: "default-context",
+			want:         "top-context",
+			wantStored:   "top-context",
+		},
+		{
+			name:       "--kube-context leaves a release's own kubeContext in templates",
+			override:   "cli-context",
+			release:    "release-context",
+			want:       "cli-context",
+			wantStored: "release-context",
+		},
+		{
+			name:         "--kube-context over environment",
+			override:     "cli-context",
+			helmDefaults: "cli-context",
+			environment:  "env-context",
+			want:         "cli-context",
+			wantStored:   "cli-context",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				logger:              zap.NewNop().Sugar(),
+				fs:                  &filesystem.FileSystem{Glob: func(s string) ([]string, error) { return nil, nil }},
+				basePath:            ".",
+				OverrideKubeContext: tt.override,
+				HelmDefaults: HelmSpec{
+					KubeContext: tt.helmDefaults,
+				},
+				Environments: map[string]EnvironmentSpec{
+					"production": {KubeContext: tt.environment},
+				},
+				Env: environment.Environment{Name: "production"},
+				Releases: []ReleaseSpec{{
+					Name:        "app",
+					Chart:       "test-chart",
+					Namespace:   "ns-{{ .Release.KubeContext }}",
+					KubeContext: tt.release,
+				}},
+				RenderedValues: map[string]any{},
+			}
+
+			r, err := state.ExecuteTemplates()
+			require.NoError(t, err)
+
+			release := &r.Releases[0]
+			require.Equal(t, tt.want, r.getKubeContext(release))
+			require.Equal(t, tt.wantStored, release.KubeContext)
+			require.Equal(t, "ns-"+tt.wantStored, release.Namespace)
 		})
 	}
 }

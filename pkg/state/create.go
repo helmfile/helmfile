@@ -60,6 +60,13 @@ type StateCreator struct {
 
 	valsRuntime vals.Evaluator
 
+	// ValsExcludeSecretRuntime is an optional vals evaluator created with
+	// vals' ExcludeSecret option (see plugins.ValsInstanceExcludeSecret).
+	// When set, `helmfile diff` without --show-secrets keeps `secretref+...`
+	// entries unresolved in temporary values files.
+	// See https://github.com/helmfile/helmfile/issues/2738
+	ValsExcludeSecretRuntime vals.Evaluator
+
 	Strict bool
 
 	LoadFile func(inheritedEnv, overrodeEnv *environment.Environment, baseDir, file string, evaluateBases bool) (*HelmState, error)
@@ -133,6 +140,7 @@ func (c *StateCreator) Parse(content []byte, baseDir, file string) (*HelmState, 
 
 	state.logger = c.logger
 	state.valsRuntime = c.valsRuntime
+	state.valsExcludeSecretRuntime = c.ValsExcludeSecretRuntime
 
 	return &state, nil
 }
@@ -196,6 +204,9 @@ func (c *StateCreator) ParseAndLoad(content []byte, baseDir, file string, envNam
 		if len(state.Bases) > 0 {
 			return nil, errors.New("nested `base` helmfile is unsupported. please submit a feature request if you need this!")
 		}
+		// A base is parsed with the including helmfile's directory; its own
+		// relative paths are resolved from the base's directory.
+		state.rebaseBasePaths(filepath.Dir(file))
 	} else {
 		state, err = c.loadBases(envValues, overrode, state, baseDir)
 		if err != nil {
@@ -222,6 +233,12 @@ func (c *StateCreator) ParseAndLoad(content []byte, baseDir, file string, envNam
 		return nil, fmt.Errorf("rendering values: %w", err)
 	}
 	state.RenderedValues = vals
+
+	if evaluateBases {
+		for _, w := range state.reservedLabelWarnings() {
+			c.logger.Warnf("WARNING: %s", w)
+		}
+	}
 
 	return state, nil
 }
@@ -409,7 +426,9 @@ func (c *StateCreator) loadEnvValues(st *HelmState, name string, failOnMissingEn
 		if err != nil {
 			return nil, err
 		}
-		valuesVals, err = st.loadValuesEntries(envSpec.MissingFileHandler, envValuesEntries, c.remote, loadValuesEntriesEnv, name, envSpec.MergeStrategy)
+		// The values are fetched with the same missingFileHandlerConfig as the secrets above.
+		resolveFileOpts := st.getEnvMissingFileHandlerConfig(envSpec).resolveFileOptions()
+		valuesVals, err = st.loadValuesEntries(envSpec.MissingFileHandler, envValuesEntries, c.remote, loadValuesEntriesEnv, name, envSpec.MergeStrategy, resolveFileOpts...)
 		if err != nil {
 			return nil, err
 		}
@@ -435,7 +454,8 @@ func (c *StateCreator) loadEnvValues(st *HelmState, name string, failOnMissingEn
 		if ctxEnv.Name != "" {
 			newEnv.Name = ctxEnv.Name
 		}
-		if ctxEnv.KubeContext != "" {
+		// Like the values above, the current layer's own kubeContext wins and ctxEnv only fills the gap.
+		if newEnv.KubeContext == "" {
 			newEnv.KubeContext = ctxEnv.KubeContext
 		}
 	}
@@ -538,7 +558,7 @@ func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles
 		func() {
 			sortedSecrets := make([]secretResult, inputsSize)
 
-			for i := 0; i < inputsSize; i++ {
+			for range inputsSize {
 				result := <-results
 				sortedSecrets[result.id] = result
 			}
@@ -565,13 +585,13 @@ func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles
 	return decryptedFilesKeeper, nil
 }
 
-func (st *HelmState) loadValuesEntries(missingFileHandler *string, entries []any, remote *remote.Remote, ctxEnv *environment.Environment, envName string, mergeStrategy string) (map[string]any, error) {
+func (st *HelmState) loadValuesEntries(missingFileHandler *string, entries []any, remote *remote.Remote, ctxEnv *environment.Environment, envName string, mergeStrategy string, opts ...resolveFileOption) (map[string]any, error) {
 	var envVals map[string]any
 
 	valuesEntries := append([]any{}, entries...)
 	ld := NewEnvironmentValuesLoader(st.storage(), st.fs, st.logger, remote)
 	var err error
-	envVals, err = ld.LoadEnvironmentValues(missingFileHandler, valuesEntries, ctxEnv, envName, mergeStrategy)
+	envVals, err = ld.LoadEnvironmentValues(missingFileHandler, valuesEntries, ctxEnv, envName, mergeStrategy, opts...)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package maputil
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -11,13 +12,9 @@ func CastKeysToStrings(s any) (map[string]any, error) {
 	switch src := s.(type) {
 	case map[any]any:
 		for k, v := range src {
-			var strK string
-			switch typedK := k.(type) {
-			case string:
-				strK = typedK
-			default:
-				return nil, fmt.Errorf("unexpected type of key in map: expected string, got %T: value=%v, map=%v", typedK, typedK, src)
-			}
+			// YAML allows keys such as 404 or true, which decode to int or
+			// bool. Helm turns them into strings, so do the same here.
+			strK := fmt.Sprintf("%v", k)
 
 			castedV, err := RecursivelyStringifyMapKey(v)
 			if err != nil {
@@ -37,6 +34,44 @@ func CastKeysToStrings(s any) (map[string]any, error) {
 		}
 	}
 	return new, nil
+}
+
+// DeepCopyMap creates a deep copy of a map[string]any, recursively copying all
+// nested maps and slices. Unlike YAML marshal/unmarshal round-trips, it preserves
+// the original Go types of all values (e.g. the string "true" stays a string,
+// not a bool) and never loses data due to special characters in values.
+// It also normalises map[any]any keys to strings, matching CastKeysToStrings.
+func DeepCopyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	result := make(map[string]any, len(m))
+	for k, v := range m {
+		result[k] = deepCopyValue(v)
+	}
+	return result
+}
+
+func deepCopyValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return DeepCopyMap(val)
+	case map[any]any:
+		copied := make(map[string]any, len(val))
+		for k, item := range val {
+			copied[fmt.Sprintf("%v", k)] = deepCopyValue(item)
+		}
+		return copied
+	case []any:
+		copied := make([]any, len(val))
+		for i, item := range val {
+			copied[i] = deepCopyValue(item)
+		}
+		return copied
+	default:
+		// Primitives (string, int, bool, nil, float, etc.) are copied by value.
+		return val
+	}
 }
 
 func RecursivelyStringifyMapKey(v any) (any, error) {
@@ -73,83 +108,111 @@ type keyArg struct {
 	key string
 }
 
+// getMap returns the map stored at a.key, replacing any value of another
+// type so that a later assignment such as foo.bar=2 wins over an earlier
+// foo=1 instead of panicking.
 func (a keyArg) getMap(m map[string]any) map[string]any {
-	_, ok := m[a.key]
+	t, ok := m[a.key].(map[string]any)
 	if !ok {
-		m[a.key] = map[string]any{}
+		t = map[string]any{}
+		m[a.key] = t
 	}
-	switch t := m[a.key].(type) {
-	case map[string]any:
-		return t
-	default:
-		panic(fmt.Errorf("unexpected type: %v(%T)", t, t))
-	}
+	return t
 }
 
 func (a keyArg) set(m map[string]any, value any) {
 	m[a.key] = value
 }
 
+// indexedKeyArg is a key followed by one or more list indexes, such as
+// foo[0] or foo[0][1]. As in Helm's --set, each index after the first one
+// addresses a list nested in the element that the previous index addresses.
 type indexedKeyArg struct {
-	key   string
-	index int
+	key     string
+	indexes []int
 }
 
+// getArray returns the innermost array that a addresses, the one that holds
+// the last index, creating or growing it and every array on the way so that
+// each index fits. A value of another type is replaced by a new array, so the
+// later assignment wins.
 func (a indexedKeyArg) getArray(m map[string]any) []any {
-	_, ok := m[a.key]
-	if !ok {
-		m[a.key] = make([]any, a.index+1)
+	t := growArray(m[a.key], a.indexes[0])
+	m[a.key] = t
+	for n := 1; n < len(a.indexes); n++ {
+		nested := growArray(t[a.indexes[n-1]], a.indexes[n])
+		t[a.indexes[n-1]] = nested
+		t = nested
 	}
-	switch t := m[a.key].(type) {
-	case []any:
-		if len(t) <= a.index {
-			t2 := make([]any, a.index+1)
-			copy(t2, t)
-			t = t2
-		}
-		return t
-	default:
-		panic(fmt.Errorf("unexpected type: %v(%T)", t, t))
-	}
+	return t
 }
 
+// growArray returns v as an array that is long enough to hold index. A value
+// of another type is replaced by a new array.
+func growArray(v any, index int) []any {
+	t, _ := v.([]any)
+	if len(t) <= index {
+		t2 := make([]any, index+1)
+		copy(t2, t)
+		t = t2
+	}
+	return t
+}
+
+func (a indexedKeyArg) lastIndex() int {
+	return a.indexes[len(a.indexes)-1]
+}
+
+// getMap returns the map stored at the element that a addresses, replacing a
+// missing value or a value of another type with a new map.
 func (a indexedKeyArg) getMap(m map[string]any) map[string]any {
 	t := a.getArray(m)
-	if t[a.index] == nil {
-		t[a.index] = map[string]any{}
+	elem, ok := t[a.lastIndex()].(map[string]any)
+	if !ok {
+		elem = map[string]any{}
+		t[a.lastIndex()] = elem
 	}
-	switch t := t[a.index].(type) {
-	case map[string]any:
-		return t
-	default:
-		panic(fmt.Errorf("unexpected type: %v(%T)", t, t))
-	}
+	return elem
 }
 
 func (a indexedKeyArg) set(m map[string]any, value any) {
 	t := a.getArray(m)
-	t[a.index] = value
-	m[a.key] = t
+	t[a.lastIndex()] = value
 }
 
-func getCursor(key string) arg {
-	key = strings.ReplaceAll(key, "[", " ")
-	key = strings.ReplaceAll(key, "]", " ")
-	k := key
-	idx := 0
+// getCursor parses one part of a key: either a map key such as "foo", or a
+// key followed by list indexes such as "foo[0]" or "foo[0][1]". A missing
+// key before the first "[", an index that is not a number, and anything else
+// after an index, such as "foo[a]" or "foo[0]bar", are errors, as they are
+// in Helm's --set.
+func getCursor(key string) (arg, error) {
+	name, rest, found := strings.Cut(key, "[")
+	if !found {
+		return keyArg{key: key}, nil
+	}
+	if name == "" {
+		return nil, invalidListIndexError(key)
+	}
 
-	n, err := fmt.Sscanf(key, "%s %d", &k, &idx)
-
-	if n == 2 && err == nil {
-		return indexedKeyArg{
-			key:   k,
-			index: idx,
+	var indexes []int
+	for {
+		digits, after, closed := strings.Cut(rest, "]")
+		index, err := strconv.Atoi(digits)
+		if !closed || err != nil {
+			return nil, invalidListIndexError(key)
+		}
+		indexes = append(indexes, index)
+		if after == "" {
+			return indexedKeyArg{key: name, indexes: indexes}, nil
+		}
+		if rest, found = strings.CutPrefix(after, "["); !found {
+			return nil, invalidListIndexError(key)
 		}
 	}
+}
 
-	return keyArg{
-		key: key,
-	}
+func invalidListIndexError(key string) error {
+	return fmt.Errorf("invalid list index in %q: expected <key>[<index>]", key)
 }
 
 func ParseKey(key string) []string {
@@ -179,16 +242,42 @@ func ParseKey(key string) []string {
 	return r
 }
 
-func Set(m map[string]any, key []string, value string, stringBool bool) {
+// MaxIndex is the largest list index accepted by Set, the same limit Helm
+// applies to --set.
+const MaxIndex = 65536
+
+// Set assigns value at key in m. It returns an error, leaving m unchanged,
+// when a list index in key is malformed, negative or greater than MaxIndex.
+func Set(m map[string]any, key []string, value string, stringBool bool) error {
 	if len(key) == 0 {
 		panic(fmt.Errorf("bug: unexpected length of key: %d", len(key)))
 	}
 
-	for len(key) > 1 {
-		m, key = getCursor(key[0]).getMap(m), key[1:]
+	cursors := make([]arg, len(key))
+	for i, k := range key {
+		cursor, err := getCursor(k)
+		if err != nil {
+			return err
+		}
+		if indexed, ok := cursor.(indexedKeyArg); ok {
+			for _, index := range indexed.indexes {
+				if index < 0 {
+					return fmt.Errorf("negative index %d not allowed in %q", index, k)
+				}
+				if index > MaxIndex {
+					return fmt.Errorf("index %d in %q is greater than the maximum supported index of %d", index, k, MaxIndex)
+				}
+			}
+		}
+		cursors[i] = cursor
 	}
 
-	getCursor(key[0]).set(m, typedVal(value, stringBool))
+	for _, cursor := range cursors[:len(cursors)-1] {
+		m = cursor.getMap(m)
+	}
+
+	cursors[len(cursors)-1].set(m, typedVal(value, stringBool))
+	return nil
 }
 
 func typedVal(val string, st bool) any {
@@ -225,16 +314,14 @@ func typedVal(val string, st bool) any {
 }
 
 // MergeMaps merges two maps with special handling for nested maps and arrays.
-func MergeMaps(a, b map[string]interface{}, opts ...MergeOptions) map[string]interface{} {
+func MergeMaps(a, b map[string]any, opts ...MergeOptions) map[string]any {
 	arrayStrategy := ArrayMergeStrategySparse
 	if len(opts) > 0 {
 		arrayStrategy = opts[0].ArrayStrategy
 	}
 
-	out := make(map[string]interface{}, len(a))
-	for k, v := range a {
-		out[k] = v
-	}
+	out := make(map[string]any, len(a))
+	maps.Copy(out, a)
 	for k, v := range b {
 		if v == nil {
 			// If key doesn't exist in base, add nil (issue #1154).
@@ -244,9 +331,9 @@ func MergeMaps(a, b map[string]interface{}, opts ...MergeOptions) map[string]int
 			}
 			continue
 		}
-		if v, ok := v.(map[string]interface{}); ok {
+		if v, ok := v.(map[string]any); ok {
 			if bv, ok := out[k]; ok {
-				if bv, ok := bv.(map[string]interface{}); ok {
+				if bv, ok := bv.(map[string]any); ok {
 					out[k] = MergeMaps(bv, v, opts...)
 					continue
 				}
@@ -306,47 +393,38 @@ type MergeOptions struct {
 //     explicitly setting an empty array should clear the base array.
 //   - Explicit `[null, value]` in YAML is treated as sparse (rare but correct).
 //
-// Recursive behavior: When merging maps within array elements, the same strategy
-// is propagated to nested MergeMaps calls, maintaining consistent merge semantics.
+// Recursive behavior: When merging maps or arrays within array elements, the
+// same strategy is propagated to the nested MergeMaps and mergeSlices calls,
+// maintaining consistent merge semantics. With ArrayMergeStrategyMerge, a CLI
+// override such as foo[0][1]=x therefore keeps the other elements of foo[0].
+// With ArrayMergeStrategySparse, a nested array is merged into the base one
+// only when it contains a nil itself; a complete nested array replaces the
+// base one, as a complete outer array does.
 func mergeSlices(base, override []any, strategy ArrayMergeStrategy) []any {
 	if strategy == ArrayMergeStrategyReplace {
 		return override
 	}
 
-	if strategy == ArrayMergeStrategySparse {
-		isSparse := false
-		for _, v := range override {
-			if v == nil {
-				isSparse = true
-				break
-			}
-		}
-		if !isSparse {
-			return override
-		}
+	if strategy == ArrayMergeStrategySparse && !isSparse(override) {
+		return override
 	}
 
 	// Merge element-by-element (for ArrayMergeStrategyMerge or sparse arrays)
-	maxLen := len(base)
-	if len(override) > maxLen {
-		maxLen = len(override)
-	}
+	maxLen := max(len(override), len(base))
 
-	result := make([]interface{}, maxLen)
+	result := make([]any, maxLen)
 	copy(result, base)
 
-	for i := 0; i < len(override); i++ {
+	for i := range override {
 		overrideVal := override[i]
 		if overrideVal == nil {
 			continue
 		}
 
-		if overrideMap, ok := overrideVal.(map[string]any); ok {
-			if i < len(base) {
-				if baseMap, ok := base[i].(map[string]any); ok {
-					result[i] = MergeMaps(baseMap, overrideMap, MergeOptions{ArrayStrategy: strategy})
-					continue
-				}
+		if i < len(base) {
+			if merged, ok := mergeElement(base[i], overrideVal, strategy); ok {
+				result[i] = merged
+				continue
 			}
 		}
 
@@ -354,4 +432,33 @@ func mergeSlices(base, override []any, strategy ArrayMergeStrategy) []any {
 	}
 
 	return result
+}
+
+// isSparse reports whether an override array contains a nil, which marks the
+// element as inherited from the base array.
+func isSparse(override []any) bool {
+	for _, v := range override {
+		if v == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeElement merges one element of an override array into the element at the
+// same index of the base array when both hold a map or an array, which are
+// merged recursively with the same strategy. It reports false when the override
+// element is to be used as-is instead.
+func mergeElement(baseVal, overrideVal any, strategy ArrayMergeStrategy) (any, bool) {
+	switch overrideVal := overrideVal.(type) {
+	case map[string]any:
+		if baseMap, ok := baseVal.(map[string]any); ok {
+			return MergeMaps(baseMap, overrideVal, MergeOptions{ArrayStrategy: strategy}), true
+		}
+	case []any:
+		if baseSlice, ok := baseVal.([]any); ok {
+			return mergeSlices(baseSlice, overrideVal, strategy), true
+		}
+	}
+	return nil, false
 }

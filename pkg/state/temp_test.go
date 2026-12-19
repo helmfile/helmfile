@@ -35,42 +35,46 @@ func TestGenerateID(t *testing.T) {
 		})
 	}
 
+	// NOTE: These hashes are derived from the full ReleaseSpec struct via
+	// generateValuesID -> HashObject. Adding or renaming fields on ReleaseSpec
+	// (even nil-defaulted pointer fields like ResolveOCIVersions) shifts every
+	// expected hash below. Regenerate the values whenever the struct changes.
 	run(testcase{
 		subject: "baseline",
 		release: ReleaseSpec{Name: "foo", Chart: "incubator/raw"},
-		want:    "foo-values-7f6f8d74dd",
+		want:    "foo-values-66b6b57c5",
 	})
 
 	run(testcase{
 		subject: "different bytes content",
 		release: ReleaseSpec{Name: "foo", Chart: "incubator/raw"},
 		data:    []byte(`{"k":"v"}`),
-		want:    "foo-values-5fc74c864c",
+		want:    "foo-values-764568cb",
 	})
 
 	run(testcase{
 		subject: "different map content",
 		release: ReleaseSpec{Name: "foo", Chart: "incubator/raw"},
 		data:    map[string]any{"k": "v"},
-		want:    "foo-values-77df88dd65",
+		want:    "foo-values-78dcc498c4",
 	})
 
 	run(testcase{
 		subject: "different chart",
 		release: ReleaseSpec{Name: "foo", Chart: "stable/envoy"},
-		want:    "foo-values-77c96457f7",
+		want:    "foo-values-788fc9bdf8",
 	})
 
 	run(testcase{
 		subject: "different name",
 		release: ReleaseSpec{Name: "bar", Chart: "incubator/raw"},
-		want:    "bar-values-6695f7ff4c",
+		want:    "bar-values-6b4546d548",
 	})
 
 	run(testcase{
 		subject: "specific ns",
 		release: ReleaseSpec{Name: "foo", Chart: "incubator/raw", Namespace: "myns"},
-		want:    "myns-foo-values-9b9484d4c",
+		want:    "myns-foo-values-75b997c6dd",
 	})
 
 	for id, n := range ids {

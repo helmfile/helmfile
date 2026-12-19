@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	goContext "context"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,8 @@ import (
 
 	"dario.cat/mergo"
 	"github.com/helmfile/vals"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"github.com/helmfile/helmfile/pkg/environment"
@@ -19,6 +22,7 @@ import (
 	"github.com/helmfile/helmfile/pkg/policy"
 	"github.com/helmfile/helmfile/pkg/remote"
 	"github.com/helmfile/helmfile/pkg/state"
+	"github.com/helmfile/helmfile/pkg/telemetry"
 )
 
 const (
@@ -32,6 +36,11 @@ type desiredStateLoader struct {
 	overrideKustomizeBinary string
 	enableLiveOutput        bool
 
+	// traceCtx carries the helmfile.load span context; render/parse spans
+	// attach to it. nil falls back to context.Background, which with tracing
+	// disabled makes span starts no-ops.
+	traceCtx goContext.Context
+
 	env       string
 	namespace string
 	chart     string
@@ -44,7 +53,17 @@ type desiredStateLoader struct {
 	logger      *zap.SugaredLogger
 	valsRuntime vals.Evaluator
 
+	valsExcludeSecretRuntime vals.Evaluator
+
 	lockFilePath string
+}
+
+// spanCtx returns the loader's span parent context.
+func (ld *desiredStateLoader) spanCtx() goContext.Context {
+	if ld.traceCtx != nil {
+		return ld.traceCtx
+	}
+	return goContext.Background()
 }
 
 func (ld *desiredStateLoader) Load(f string, opts LoadOpts) (*state.HelmState, error) {
@@ -101,10 +120,33 @@ func (ld *desiredStateLoader) Load(f string, opts LoadOpts) (*state.HelmState, e
 		file = filepath.Base(f)
 	}
 
-	st, err := ld.loadFileWithOverrides(nil, overrodeEnv, dir, file, true)
+	// environments inheritance must be injected pre-load: environment values are
+	// baked into RenderedValues during ParseAndLoad (see create.go), so merging
+	// them post-load would leave stale values. Passing the parent's resolved
+	// env as ctxEnv makes the parent's values the base, which the child's own
+	// environments: block then overrides per key (create.go loadEnvValues).
+	var inheritedEnv *environment.Environment
+	if opts.Inherited != nil {
+		inheritedEnv = opts.Inherited.Env
+	}
+
+	st, err := ld.loadFileWithOverrides(inheritedEnv, overrodeEnv, dir, file, true)
 	if err != nil {
 		return nil, err
 	}
+
+	// Apply inherited parent config for the 6 pure fields (environments was
+	// handled above via inheritedEnv). Child wins; parent fills gaps.
+	if opts.Inherited != nil {
+		if err := st.MergeInherited(opts.Inherited); err != nil {
+			return nil, err
+		}
+	}
+
+	// Footgun guard for issue #1495: a release references a repository the
+	// parent declares but the child lacks (and did not inherit). Suggests
+	// `inherits: [repositories]`. No-op when ParentRepoNames is empty.
+	st.WarnUninheritedRepos(opts.ParentRepoNames, ld.logger)
 
 	if opts.Reverse {
 		st.Reverse()
@@ -189,6 +231,7 @@ func (ld *desiredStateLoader) loadFileWithOverrides(inheritedEnv, overrodeEnv *e
 
 func (a *desiredStateLoader) underlying() *state.StateCreator {
 	c := state.NewCreator(a.logger, a.fs, a.valsRuntime, a.getHelm, a.overrideHelmBinary, a.overrideKustomizeBinary, a.remote, a.enableLiveOutput, a.lockFilePath)
+	c.ValsExcludeSecretRuntime = a.valsExcludeSecretRuntime
 	c.LoadFile = a.loadFile
 	return c
 }
@@ -213,6 +256,16 @@ func (a *desiredStateLoader) rawLoad(yaml []byte, baseDir, file string, evaluate
 	st.Helmfiles = helmfiles
 
 	return st, nil
+}
+
+// parsePart wraps rawLoad for one document part in a helmfile.parse span.
+func (ld *desiredStateLoader) parsePart(rawContent []byte, baseDir, filename string, evaluateBases bool, env, overrodeEnv *environment.Environment) (*state.HelmState, error) {
+	_, span := telemetry.Tracer(telemetry.ScopeHelmfile).Start(ld.spanCtx(), "helmfile.parse",
+		trace.WithAttributes(attribute.String("helmfile.state_file", filename)),
+	)
+	defer span.End()
+
+	return ld.rawLoad(rawContent, baseDir, filename, evaluateBases, env, overrodeEnv)
 }
 
 func (ld *desiredStateLoader) load(env, overrodeEnv *environment.Environment, baseDir, filename string, content []byte, evaluateBases bool) (*state.HelmState, error) {
@@ -257,14 +310,7 @@ func (ld *desiredStateLoader) load(env, overrodeEnv *environment.Environment, ba
 			rawContent = part
 		}
 
-		currentState, err := ld.rawLoad(
-			rawContent,
-			baseDir,
-			filename,
-			evaluateBases,
-			env,
-			overrodeEnv,
-		)
+		currentState, err := ld.parsePart(rawContent, baseDir, filename, evaluateBases, env, overrodeEnv)
 		if err != nil {
 			return nil, err
 		}

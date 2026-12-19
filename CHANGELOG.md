@@ -1,3 +1,39 @@
+## [Unreleased]
+
+### Changed
+
+- `helmfile apply` now always reruns `helm upgrade` for releases that exist in the cluster but are not in the `deployed` state (e.g. `failed` or `pending`), even when helm-diff reports no changes. Previously an unchanged failed release was silently skipped, giving the false impression of a successful deployment. `helmfile diff --detailed-exitcode` likewise reports such releases as changed (exit code 2); a plain `helmfile diff` is unaffected. Releases checked through the `HELMFILE_USE_HELM_STATUS_TO_CHECK_RELEASE_EXISTENCE` environment variable keep the previous behavior, because `helm status` cannot distinguish release states (#1043)
+- `helm list` is now invoked with `-o yaml` and its output is parsed into a structured release description instead of tab-separated text (#1043)
+- `helmfile sync` and `helmfile apply` now read the deployed chart version for the end-of-run summary via `helm history <release> --max 1` instead of a namespace-wide `helm list --filter ^<release>$` scan, which listed every release in the namespace after each installed release and slowed runs with many or history-heavy releases (#2915)
+
+### Added
+
+- Add `condition` to release `dependencies:` entries, written to the generated `Chart.yaml`; it defaults to `<alias or chart name>.enabled` when empty (#1258)
+- Add opt-in OpenTelemetry tracing and metrics (`--otel-tracing` / `HELMFILE_OTEL_TRACING`, experimental): command/state-load/release/hook spans with one span per helm subprocess, plus `helmfile.helm.exec.duration`, `helmfile.release.duration`, and `helmfile.release.count` metrics (per-release dimensions opt-in via `HELMFILE_OTEL_METRICS_PER_RELEASE`), exported via standard `OTEL_*` environment variables. See [docs/otel.md](docs/otel.md) and the [design proposal](docs/proposals/otel-tracing.md) (#2767)
+- Add support for `conditionTemplate` and allow `condition` to be set directly to `true` or `false`.
+- Add `--allow-failed-releases` global flag to continue preparing charts for the remaining releases when chart preparation fails for a release; failed releases are skipped and all failures are reported at the end (#2616)
+- Add the `dir=` selector for path-based release filtering and sub-helmfile traversal skip (#2609)
+
+### Deprecated
+
+- The label key `dir` is now reserved for the `dir=` selector. User-defined `dir` labels in `commonLabels` or release `labels` log a warning and are ignored for selector matching; they will be rejected with an error in a future release (#2609)
+- Resolving a relative path declared in a base helmfile from the directory of the helmfile that includes it is deprecated. Paths now resolve from the base's own directory; a path that only exists next to the including helmfile still works but logs a deprecation warning (#2921)
+
+### Fixed
+
+- An HTTP remote file whose download fails partway is no longer left in the cache; the next run used to take the truncated file as complete
+- Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the top-level `values`; the `helmfiles` path) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
+- Fix go-getter remote sources without an `@` selector, e.g. `git::https://git.company.org/helmfiles/global/azure.yaml?ref=master`, failing to download because the host and the path were joined without a `/` (#2973)
+
+### Dependencies
+
+- Update helm-diff to v3.15.16
+- Bump github.com/helmfile/vals from 0.51.1 to 0.52.0
+
+### Fixed
+
+- A sub-helmfile with `inherits: [environments]` now applies the parent environment's `kubeContext` to its releases; they used to ignore it. The sub-helmfile's own `kubeContext` for that environment still wins, as its values do. For the same reason, in a multi-document helmfile `.Environment.KubeContext` now renders the later document's `kubeContext`, the one helm already received, instead of the first document's (#2928)
+
 ## [1.4.1] - 2026-03-03
 
 ### Fixed

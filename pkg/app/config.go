@@ -1,6 +1,12 @@
 package app
 
-import "go.uber.org/zap"
+import (
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/helmfile/helmfile/pkg/agent/llm"
+)
 
 type ConfigProvider interface {
 	Args() string
@@ -11,8 +17,10 @@ type ConfigProvider interface {
 	DisableForceUpdate() bool
 	EnforcePluginVerification() bool
 	HelmOCIPlainHTTP() bool
+	RepoRetry() int
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	SequentialHelmfiles() bool
 
 	FileOrDir() string
@@ -51,6 +59,7 @@ type ApplyConfigProvider interface {
 	Cascade() string
 	HideNotes() bool
 	TakeOwnership() bool
+	ServerSide() string
 	SuppressOutputLineRegex() []string
 
 	Values() []string
@@ -58,6 +67,7 @@ type ApplyConfigProvider interface {
 	SkipCRDs() bool
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	Wait() bool
 	WaitRetries() int
 	WaitForJobs() bool
@@ -82,9 +92,11 @@ type ApplyConfigProvider interface {
 	Validate() bool
 	SkipCleanup() bool
 	SkipDiffOnInstall() bool
+	SkipDiffValidationOnInstall() bool
 
 	DiffArgs() string
 	SyncArgs() string
+	TemplateArgs() string
 
 	SyncReleaseLabels() bool
 
@@ -93,6 +105,10 @@ type ApplyConfigProvider interface {
 	TrackMode() string
 	TrackTimeout() int
 	TrackLogs() bool
+	TrackLogsUntilReady() bool
+	TrackFailedLogs() bool
+	TrackLogsInterval() time.Duration
+	HelmStuckGrace() int
 	TrackFailOnError() bool
 
 	Description() string
@@ -110,6 +126,7 @@ type SyncConfigProvider interface {
 	PostRendererArgs() []string
 	HideNotes() bool
 	TakeOwnership() bool
+	ServerSide() string
 	Cascade() string
 
 	Values() []string
@@ -117,6 +134,7 @@ type SyncConfigProvider interface {
 	SkipCRDs() bool
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	Wait() bool
 	WaitRetries() int
 	WaitForJobs() bool
@@ -133,9 +151,18 @@ type SyncConfigProvider interface {
 	TrackMode() string
 	TrackTimeout() int
 	TrackLogs() bool
+	TrackLogsUntilReady() bool
+	TrackFailedLogs() bool
+	TrackLogsInterval() time.Duration
+	HelmStuckGrace() int
 	TrackFailOnError() bool
 
+	Color() bool
+	NoColor() bool
+
 	Description() string
+
+	TemplateArgs() string
 
 	DAGConfig
 
@@ -158,6 +185,7 @@ type DiffConfigProvider interface {
 	SkipCRDs() bool
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 
 	IncludeTests() bool
 
@@ -167,7 +195,9 @@ type DiffConfigProvider interface {
 	NoHooks() bool
 	SuppressDiff() bool
 	SkipDiffOnInstall() bool
+	SkipDiffValidationOnInstall() bool
 	DiffArgs() string
+	TemplateArgs() string
 
 	DAGConfig
 
@@ -178,9 +208,41 @@ type DiffConfigProvider interface {
 	Context() int
 	DiffOutput() string
 	TakeOwnership() bool
+	ServerSide() string
 
 	concurrencyConfig
 	valuesControlMode
+}
+
+// DiffSummaryConfigProvider is implemented by the `helmfile diff` configuration.
+// It is kept out of DiffConfigProvider on purpose: apply and sync configs are
+// type-asserted to DiffConfigProvider for their interactive diff preview, and
+// a method they lack would silently disable that preview.
+type DiffSummaryConfigProvider interface {
+	DiffSummary() bool
+}
+
+// DoctorConfigProvider is the configuration surface required by App.Doctor.
+// It embeds DiffConfigProvider because doctor is a strict superset of diff:
+// the same helm-diff flags plus a handful of AI-specific knobs.
+//
+// The LLM-related accessors return the flag-sourced config only; env and
+// helmfile.yaml sources are resolved by the doctor package itself
+// (see pkg/agent/doctor/config.go).
+type DoctorConfigProvider interface {
+	DiffConfigProvider
+
+	// FlagLLMConfig returns the LLM configuration sourced from --llm-* flags.
+	// Empty fields mean "flag not set" and do not override env/yaml.
+	FlagLLMConfig() llm.Config
+
+	// Force skips the high-risk exit-code-2 gate.
+	Force() bool
+
+	// DoctorOutput returns the report format ("text" or "json"). Named
+	// DoctorOutput to avoid colliding with DiffConfigProvider.DiffOutput
+	// which is the helm-diff plugin output format.
+	DoctorOutput() string
 }
 
 type DestroyConfigProvider interface {
@@ -189,9 +251,11 @@ type DestroyConfigProvider interface {
 
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	SkipCharts() bool
 	DeleteWait() bool
 	DeleteTimeout() int
+	NoColor() bool
 
 	interactive
 	loggingConfig
@@ -203,6 +267,7 @@ type TestConfigProvider interface {
 
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	Timeout() int
 	Cleanup() bool
 	Logs() bool
@@ -217,6 +282,7 @@ type LintConfigProvider interface {
 	Set() []string
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	SkipCleanup() bool
 
 	DAGConfig
@@ -234,6 +300,7 @@ type UnittestConfigProvider interface {
 	DebugPlugin() bool
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	SkipCleanup() bool
 
 	DAGConfig
@@ -244,6 +311,7 @@ type UnittestConfigProvider interface {
 type FetchConfigProvider interface {
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	OutputDir() string
 	OutputDirTemplate() string
 	WriteOutput() bool
@@ -263,6 +331,7 @@ type TemplateConfigProvider interface {
 	Validate() bool
 	SkipDeps() bool
 	SkipRefresh() bool
+	AllowFailedReleases() bool
 	SkipCleanup() bool
 	SkipTests() bool
 	OutputDir() string
@@ -270,6 +339,7 @@ type TemplateConfigProvider interface {
 	NoHooks() bool
 	KubeVersion() string
 	ShowOnly() []string
+	TemplateArgs() string
 
 	DAGConfig
 
@@ -298,12 +368,14 @@ type WriteValuesConfigProvider interface {
 
 type StatusesConfigProvider interface {
 	Args() string
+	AllowFailedReleases() bool
 
 	concurrencyConfig
 }
 
 type StateConfigProvider interface {
 	EmbedValues() bool
+	SkipCharts() bool
 }
 
 type DAGConfigProvider any

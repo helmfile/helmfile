@@ -3,15 +3,19 @@ package app
 import (
 	"bytes"
 	goContext "context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"text/tabwriter"
 
 	"github.com/helmfile/vals"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"github.com/helmfile/helmfile/pkg/argparser"
@@ -22,6 +26,7 @@ import (
 	"github.com/helmfile/helmfile/pkg/plugins"
 	"github.com/helmfile/helmfile/pkg/remote"
 	"github.com/helmfile/helmfile/pkg/state"
+	"github.com/helmfile/helmfile/pkg/telemetry"
 )
 
 var CleanWaitGroup sync.WaitGroup
@@ -37,6 +42,7 @@ type App struct {
 	DisableForceUpdate              bool
 	EnforcePluginVerification       bool
 	HelmOCIPlainHTTP                bool
+	RepoRetry                       int
 	DisableKubeVersionAutoDetection bool
 	SequentialHelmfiles             bool
 
@@ -58,8 +64,13 @@ type App struct {
 
 	valsRuntime vals.Evaluator
 
+	valsExcludeSecretRuntime vals.Evaluator
+
 	helms      map[helmKey]helmexec.Interface
 	helmsMutex sync.Mutex
+
+	rootHelmfileDir     string
+	rootHelmfileDirOnce sync.Once
 
 	ctx goContext.Context
 }
@@ -75,8 +86,21 @@ type HelmRelease struct {
 }
 
 func New(conf ConfigProvider) *App {
-	ctx := goContext.Background()
+	// telemetry.CommandContext returns context.Background when tracing is
+	// disabled, so this is behavior-identical to the previous explicit
+	// Background() while rooting the app context under the command span when
+	// tracing is on.
+	ctx := telemetry.CommandContext()
 	ctx, Cancel = goContext.WithCancel(ctx)
+
+	if err := absKubeconfigEnv(); err != nil && conf.Logger() != nil {
+		conf.Logger().Warnf("%v", err)
+	}
+
+	kubeconfig, err := absKubeconfig(conf.Kubeconfig())
+	if err != nil && conf.Logger() != nil {
+		conf.Logger().Warnf("%v", err)
+	}
 
 	return Init(&App{
 		OverrideKubeContext:        conf.KubeContext(),
@@ -87,9 +111,10 @@ func New(conf ConfigProvider) *App {
 		DisableForceUpdate:         conf.DisableForceUpdate(),
 		EnforcePluginVerification:  conf.EnforcePluginVerification(),
 		HelmOCIPlainHTTP:           conf.HelmOCIPlainHTTP(),
+		RepoRetry:                  conf.RepoRetry(),
 		SequentialHelmfiles:        conf.SequentialHelmfiles(),
 		Logger:                     conf.Logger(),
-		Kubeconfig:                 conf.Kubeconfig(),
+		Kubeconfig:                 kubeconfig,
 		Env:                        conf.Env(),
 		Namespace:                  conf.Namespace(),
 		Chart:                      conf.Chart(),
@@ -103,11 +128,21 @@ func New(conf ConfigProvider) *App {
 	})
 }
 
+// WithFileSystem swaps the FileSystem this App reads through while loading state.
+func (a *App) WithFileSystem(fs *filesystem.FileSystem) *App {
+	a.fs = fs
+	return a
+}
+
 func Init(app *App) *App {
 	var err error
 	app.valsRuntime, err = plugins.ValsInstance()
 	if err != nil {
 		panic(fmt.Sprintf("Failed to initialize vals runtime: %v", err))
+	}
+	app.valsExcludeSecretRuntime, err = plugins.ValsInstanceExcludeSecret()
+	if err != nil {
+		panic(fmt.Sprintf("Failed to initialize vals runtime with ExcludeSecret: %v", err))
 	}
 
 	if app.EnableLiveOutput {
@@ -147,9 +182,19 @@ func (a *App) Repos(c ReposConfigProvider) error {
 }
 
 func (a *App) Diff(c DiffConfigProvider) error {
-	var allDiffDetectedErrs []error
+	summaryEnabled := false
+	if sc, ok := c.(DiffSummaryConfigProvider); ok {
+		summaryEnabled = sc.DiffSummary()
+	}
 
-	var affectedAny bool
+	// ForEachState may visit states concurrently, so mu guards the results
+	// gathered across states.
+	var (
+		mu                  sync.Mutex
+		allDiffDetectedErrs []error
+		affectedAny         bool
+		summaryRows         []diffSummaryRow
+	)
 
 	err := a.ForEachState(func(run *Run) (bool, []error) {
 		var criticalErrs []error
@@ -160,40 +205,57 @@ func (a *App) Diff(c DiffConfigProvider) error {
 
 		var errs []error
 
+		var rows []diffSummaryRow
+
 		includeCRDs := !c.SkipCRDs()
 
 		prepErr := run.WithPreparedCharts("diff", state.ChartPrepareOptions{
-			SkipRepos:              c.SkipRefresh() || c.SkipDeps(),
-			SkipRefresh:            c.SkipRefresh(),
-			SkipDeps:               c.SkipDeps(),
-			SkipSchemaValidation:   c.SkipSchemaValidation(),
-			IncludeCRDs:            &includeCRDs,
-			Validate:               c.Validate(),
-			Concurrency:            c.Concurrency(),
-			IncludeNeeds:           c.IncludeNeeds(),
-			IncludeTransitiveNeeds: c.IncludeTransitiveNeeds(),
+			SkipRepos:   c.SkipRefresh() || c.SkipDeps(),
+			SkipRefresh: c.SkipRefresh(),
+			// A summary reports a release whose chart fails to prepare and goes on with the others.
+			AllowFailedReleases:        c.AllowFailedReleases() || summaryEnabled,
+			SkipDeps:                   c.SkipDeps(),
+			SkipSchemaValidation:       c.SkipSchemaValidation(),
+			IncludeCRDs:                &includeCRDs,
+			Validate:                   c.Validate(),
+			Concurrency:                c.Concurrency(),
+			IncludeNeeds:               c.IncludeNeeds(),
+			IncludeTransitiveNeeds:     c.IncludeTransitiveNeeds(),
+			Set:                        c.Set(),
+			Values:                     c.Values(),
+			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
+			TemplateArgs:               c.TemplateArgs(),
+			PrefetchSharedRemoteCharts: true,
 		}, func() []error {
-			msg, matched, affected, errs = a.diff(run, c)
+			var summary *state.DiffSummary
+			if summaryEnabled {
+				summary = state.NewDiffSummary()
+			}
+			msg, matched, affected, rows, errs = a.diff(run, c, summary)
 			return errs
 		})
 
-		if msg != nil {
+		// The summary table replaces the list of affected releases.
+		if msg != nil && !summaryEnabled {
 			a.Logger.Info(*msg)
+		}
+
+		if summaryEnabled {
+			rows = append(rows, diffSummaryFailedPrepareRows(run.state, run.PrepareFailures)...)
 		}
 
 		if prepErr != nil {
 			errs = append(errs, prepErr)
 		}
 
-		affectedAny = affectedAny || affected
-
+		var diffDetectedErrs []error
 		for i := range errs {
 			switch e := errs[i].(type) {
 			case *state.ReleaseError:
 				switch e.Code {
 				case 2:
 					// See https://github.com/roboll/helmfile/issues/874
-					allDiffDetectedErrs = append(allDiffDetectedErrs, e)
+					diffDetectedErrs = append(diffDetectedErrs, e)
 				default:
 					criticalErrs = append(criticalErrs, e)
 				}
@@ -202,8 +264,20 @@ func (a *App) Diff(c DiffConfigProvider) error {
 			}
 		}
 
+		mu.Lock()
+		affectedAny = affectedAny || affected
+		allDiffDetectedErrs = append(allDiffDetectedErrs, diffDetectedErrs...)
+		summaryRows = append(summaryRows, rows...)
+		mu.Unlock()
+
 		return matched, criticalErrs
 	}, c.IncludeNeeds(), c.IncludeTransitiveNeeds())
+
+	// Print the summary even when some releases failed: their errors follow it.
+	if summaryEnabled && len(summaryRows) > 0 {
+		sortDiffSummaryRows(summaryRows)
+		fmt.Println(formatDiffSummary(summaryRows))
+	}
 
 	if err != nil {
 		return err
@@ -225,6 +299,20 @@ func (a *App) Diff(c DiffConfigProvider) error {
 }
 
 func (a *App) Template(c TemplateConfigProvider) error {
+	if c.OutputDir() == "" && c.OutputDirTemplate() == "" {
+		// Without --output-dir (or --output-dir-template) the rendered manifests
+		// of every release go to stdout, one block per release, for
+		// `helmfile template | kubectl apply -f -`. Processing the state files
+		// concurrently would emit the blocks in a nondeterministic order and, once
+		// a block exceeds the pipe buffer, even interleave them mid-stream. Process
+		// them one after another so the output keeps the file order and stays
+		// well-formed. Restore the original value when Template returns so the App
+		// instance is not permanently mutated (important for tests and library use).
+		prev := a.SequentialHelmfiles
+		a.SequentialHelmfiles = true
+		defer func() { a.SequentialHelmfiles = prev }()
+	}
+
 	return a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		includeCRDs := c.IncludeCRDs()
 
@@ -238,6 +326,7 @@ func (a *App) Template(c TemplateConfigProvider) error {
 		prepErr := run.WithPreparedCharts("template", state.ChartPrepareOptions{
 			SkipRepos:              c.SkipRefresh() || c.SkipDeps(),
 			SkipRefresh:            c.SkipRefresh(),
+			AllowFailedReleases:    c.AllowFailedReleases(),
 			SkipDeps:               c.SkipDeps(),
 			SkipSchemaValidation:   c.SkipSchemaValidation(),
 			IncludeCRDs:            &includeCRDs,
@@ -250,6 +339,7 @@ func (a *App) Template(c TemplateConfigProvider) error {
 			Values:                 c.Values(),
 			KubeVersion:            c.KubeVersion(),
 			HelmOCIPlainHTTP:       a.HelmOCIPlainHTTP,
+			TemplateArgs:           c.TemplateArgs(),
 		}, func() []error {
 			ok, errs = a.template(run, c)
 			return errs
@@ -266,6 +356,8 @@ func (a *App) Template(c TemplateConfigProvider) error {
 func (a *App) WriteValues(c WriteValuesConfigProvider) error {
 	return a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		prepErr := run.WithPreparedCharts("write-values", state.ChartPrepareOptions{
+			// Note: "write-values" never prepares charts (see commandsSkipChartPrep
+			// in run.go), so AllowFailedReleases does not apply here.
 			SkipRepos:              c.SkipRefresh() || c.SkipDeps(),
 			SkipRefresh:            c.SkipRefresh(),
 			SkipDeps:               c.SkipDeps(),
@@ -313,7 +405,11 @@ func (e *MultiError) Error() string {
 }
 
 func (a *App) Lint(c LintConfigProvider) error {
-	var deferredLintErrors []error
+	// ForEachState may visit states concurrently.
+	var (
+		mu                 sync.Mutex
+		deferredLintErrors []error
+	)
 
 	err := a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		var lintErrs []error
@@ -323,11 +419,15 @@ func (a *App) Lint(c LintConfigProvider) error {
 			ForceDownload:          true,
 			SkipRepos:              c.SkipRefresh() || c.SkipDeps(),
 			SkipRefresh:            c.SkipRefresh(),
+			AllowFailedReleases:    c.AllowFailedReleases(),
 			SkipDeps:               c.SkipDeps(),
 			SkipCleanup:            c.SkipCleanup(),
 			Concurrency:            c.Concurrency(),
 			IncludeNeeds:           c.IncludeNeeds(),
 			IncludeTransitiveNeeds: c.IncludeTransitiveNeeds(),
+			Set:                    c.Set(),
+			Values:                 c.Values(),
+			HelmOCIPlainHTTP:       a.HelmOCIPlainHTTP,
 		}, func() []error {
 			ok, lintErrs, errs = a.lint(run, c)
 			return append(errs, lintErrs...)
@@ -338,7 +438,9 @@ func (a *App) Lint(c LintConfigProvider) error {
 		}
 
 		if len(lintErrs) > 0 {
+			mu.Lock()
 			deferredLintErrors = append(deferredLintErrors, lintErrs...)
+			mu.Unlock()
 		}
 
 		return
@@ -356,7 +458,11 @@ func (a *App) Lint(c LintConfigProvider) error {
 }
 
 func (a *App) Unittest(c UnittestConfigProvider) error {
-	var deferredUnittestErrors []error
+	// ForEachState may visit states concurrently.
+	var (
+		mu                     sync.Mutex
+		deferredUnittestErrors []error
+	)
 
 	err := a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		var unittestErrs []error
@@ -366,11 +472,15 @@ func (a *App) Unittest(c UnittestConfigProvider) error {
 			ForceDownload:          true,
 			SkipRepos:              c.SkipRefresh() || c.SkipDeps(),
 			SkipRefresh:            c.SkipRefresh(),
+			AllowFailedReleases:    c.AllowFailedReleases(),
 			SkipDeps:               c.SkipDeps(),
 			SkipCleanup:            c.SkipCleanup(),
 			Concurrency:            c.Concurrency(),
 			IncludeNeeds:           c.IncludeNeeds(),
 			IncludeTransitiveNeeds: c.IncludeTransitiveNeeds(),
+			Set:                    c.Set(),
+			Values:                 c.Values(),
+			HelmOCIPlainHTTP:       a.HelmOCIPlainHTTP,
 		}, func() []error {
 			ok, unittestErrs, errs = a.unittest(run, c)
 			return append(errs, unittestErrs...)
@@ -381,7 +491,9 @@ func (a *App) Unittest(c UnittestConfigProvider) error {
 		}
 
 		if len(unittestErrs) > 0 {
+			mu.Lock()
 			deferredUnittestErrors = append(deferredUnittestErrors, unittestErrs...)
+			mu.Unlock()
 		}
 
 		return
@@ -443,13 +555,15 @@ func (a *App) Fetch(c FetchConfigProvider) error {
 		}
 
 		prepErr := run.WithPreparedCharts("pull", state.ChartPrepareOptions{
-			ForceDownload:     true,
-			SkipRefresh:       c.SkipRefresh(),
-			SkipRepos:         c.SkipRefresh() || c.SkipDeps(),
-			SkipDeps:          c.SkipDeps(),
-			OutputDir:         c.OutputDir(),
-			OutputDirTemplate: c.OutputDirTemplate(),
-			Concurrency:       c.Concurrency(),
+			ForceDownload:       true,
+			SkipRefresh:         c.SkipRefresh(),
+			AllowFailedReleases: c.AllowFailedReleases(),
+			SkipRepos:           c.SkipRefresh() || c.SkipDeps(),
+			SkipDeps:            c.SkipDeps(),
+			OutputDir:           c.OutputDir(),
+			OutputDirTemplate:   c.OutputDirTemplate(),
+			Concurrency:         c.Concurrency(),
+			HelmOCIPlainHTTP:    a.HelmOCIPlainHTTP,
 		}, func() []error {
 			if c.WriteOutput() {
 				for i := range run.state.Releases {
@@ -498,18 +612,24 @@ func (a *App) Sync(c SyncConfigProvider) error {
 		includeCRDs := !c.SkipCRDs()
 
 		prepErr := run.WithPreparedCharts("sync", state.ChartPrepareOptions{
-			SkipRepos:              c.SkipRefresh() || c.SkipDeps(),
-			SkipRefresh:            c.SkipRefresh(),
-			SkipDeps:               c.SkipDeps(),
-			SkipSchemaValidation:   c.SkipSchemaValidation(),
-			Wait:                   c.Wait(),
-			WaitRetries:            c.WaitRetries(),
-			WaitForJobs:            c.WaitForJobs(),
-			IncludeCRDs:            &includeCRDs,
-			IncludeNeeds:           c.IncludeNeeds(),
-			IncludeTransitiveNeeds: c.IncludeTransitiveNeeds(),
-			Validate:               c.Validate(),
-			Concurrency:            c.Concurrency(),
+			SkipRepos:                  c.SkipRefresh() || c.SkipDeps(),
+			SkipRefresh:                c.SkipRefresh(),
+			AllowFailedReleases:        c.AllowFailedReleases(),
+			SkipDeps:                   c.SkipDeps(),
+			SkipSchemaValidation:       c.SkipSchemaValidation(),
+			Wait:                       c.Wait(),
+			WaitRetries:                c.WaitRetries(),
+			WaitForJobs:                c.WaitForJobs(),
+			IncludeCRDs:                &includeCRDs,
+			IncludeNeeds:               c.IncludeNeeds(),
+			IncludeTransitiveNeeds:     c.IncludeTransitiveNeeds(),
+			Validate:                   c.Validate(),
+			Concurrency:                c.Concurrency(),
+			Set:                        c.Set(),
+			Values:                     c.Values(),
+			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
+			TemplateArgs:               c.TemplateArgs(),
+			PrefetchSharedRemoteCharts: true,
 		}, func() []error {
 			matched, updated, es := a.SyncState(run, c)
 
@@ -555,19 +675,25 @@ func (a *App) Apply(c ApplyConfigProvider) error {
 		includeCRDs := !c.SkipCRDs()
 
 		prepErr := run.WithPreparedCharts("apply", state.ChartPrepareOptions{
-			SkipRepos:              c.SkipRefresh() || c.SkipDeps(),
-			SkipRefresh:            c.SkipRefresh(),
-			SkipDeps:               c.SkipDeps(),
-			SkipSchemaValidation:   c.SkipSchemaValidation(),
-			Wait:                   c.Wait(),
-			WaitRetries:            c.WaitRetries(),
-			WaitForJobs:            c.WaitForJobs(),
-			IncludeCRDs:            &includeCRDs,
-			SkipCleanup:            c.SkipCleanup(),
-			Validate:               c.Validate(),
-			Concurrency:            c.Concurrency(),
-			IncludeNeeds:           c.IncludeNeeds(),
-			IncludeTransitiveNeeds: c.IncludeTransitiveNeeds(),
+			SkipRepos:                  c.SkipRefresh() || c.SkipDeps(),
+			SkipRefresh:                c.SkipRefresh(),
+			AllowFailedReleases:        c.AllowFailedReleases(),
+			SkipDeps:                   c.SkipDeps(),
+			SkipSchemaValidation:       c.SkipSchemaValidation(),
+			Wait:                       c.Wait(),
+			WaitRetries:                c.WaitRetries(),
+			WaitForJobs:                c.WaitForJobs(),
+			IncludeCRDs:                &includeCRDs,
+			SkipCleanup:                c.SkipCleanup(),
+			Validate:                   c.Validate(),
+			Concurrency:                c.Concurrency(),
+			HelmOCIPlainHTTP:           a.HelmOCIPlainHTTP,
+			IncludeNeeds:               c.IncludeNeeds(),
+			IncludeTransitiveNeeds:     c.IncludeTransitiveNeeds(),
+			Set:                        c.Set(),
+			Values:                     c.Values(),
+			TemplateArgs:               c.TemplateArgs(),
+			PrefetchSharedRemoteCharts: true,
 		}, func() []error {
 			matched, updated, es := a.apply(run, c)
 
@@ -602,9 +728,10 @@ func (a *App) Apply(c ApplyConfigProvider) error {
 func (a *App) Status(c StatusesConfigProvider) error {
 	return a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		err := run.WithPreparedCharts("status", state.ChartPrepareOptions{
-			SkipRepos:   true,
-			SkipDeps:    true,
-			Concurrency: c.Concurrency(),
+			SkipRepos:           true,
+			AllowFailedReleases: c.AllowFailedReleases(),
+			SkipDeps:            true,
+			Concurrency:         c.Concurrency(),
 		}, func() []error {
 			ok, errs = a.status(run, c)
 			return errs
@@ -622,12 +749,14 @@ func (a *App) Destroy(c DestroyConfigProvider) error {
 	return a.ForEachState(func(run *Run) (ok bool, errs []error) {
 		if !c.SkipCharts() {
 			err := run.WithPreparedCharts("destroy", state.ChartPrepareOptions{
-				SkipRepos:     c.SkipRefresh() || c.SkipDeps(),
-				SkipRefresh:   c.SkipRefresh(),
-				SkipDeps:      c.SkipDeps(),
-				Concurrency:   c.Concurrency(),
-				DeleteWait:    c.DeleteWait(),
-				DeleteTimeout: c.DeleteTimeout(),
+				SkipRepos:           c.SkipRefresh() || c.SkipDeps(),
+				SkipRefresh:         c.SkipRefresh(),
+				AllowFailedReleases: c.AllowFailedReleases(),
+				SkipDeps:            c.SkipDeps(),
+				Concurrency:         c.Concurrency(),
+				HelmOCIPlainHTTP:    a.HelmOCIPlainHTTP,
+				DeleteWait:          c.DeleteWait(),
+				DeleteTimeout:       c.DeleteTimeout(),
 			}, func() []error {
 				ok, errs = a.delete(run, true, c)
 				return errs
@@ -651,10 +780,12 @@ func (a *App) Test(c TestConfigProvider) error {
 		}
 
 		err := run.WithPreparedCharts("test", state.ChartPrepareOptions{
-			SkipRepos:   c.SkipRefresh() || c.SkipDeps(),
-			SkipRefresh: c.SkipRefresh(),
-			SkipDeps:    c.SkipDeps(),
-			Concurrency: c.Concurrency(),
+			SkipRepos:           c.SkipRefresh() || c.SkipDeps(),
+			SkipRefresh:         c.SkipRefresh(),
+			AllowFailedReleases: c.AllowFailedReleases(),
+			SkipDeps:            c.SkipDeps(),
+			Concurrency:         c.Concurrency(),
+			HelmOCIPlainHTTP:    a.HelmOCIPlainHTTP,
 		}, func() []error {
 			errs = a.test(run, c)
 			return errs
@@ -669,46 +800,43 @@ func (a *App) Test(c TestConfigProvider) error {
 }
 
 func (a *App) PrintDAGState(c DAGConfigProvider) error {
-	var err error
 	return a.ForEachState(func(run *Run) (ok bool, errs []error) {
-		err = run.WithPreparedCharts("show-dag", state.ChartPrepareOptions{
+		err := run.WithPreparedCharts("show-dag", state.ChartPrepareOptions{
 			SkipRepos:   true,
 			SkipDeps:    true,
 			Concurrency: 2,
 		}, func() []error {
-			err = a.dag(run)
-			if err != nil {
+			if err := a.dag(run); err != nil {
 				errs = append(errs, err)
 			}
 			return errs
 		})
+
+		if err != nil {
+			errs = append(errs, err)
+		}
+
 		return ok, errs
 	}, false, false, SetFilter(true))
 }
 
 func (a *App) PrintState(c StateConfigProvider) error {
-	return a.ForEachState(func(run *Run) (_ bool, errs []error) {
-		err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
-			SkipRepos:   true,
-			SkipDeps:    true,
-			Concurrency: 2,
-		}, func() []error {
+	return a.ForEachState(func(run *Run) (bool, []error) {
+		printState := func() []error {
 			if c.EmbedValues() {
 				for i := range run.state.Releases {
 					r := run.state.Releases[i]
 
 					values, err := run.state.LoadYAMLForEmbedding(&r, r.Values, r.MissingFileHandler, r.ValuesPathPrefix)
 					if err != nil {
-						errs = []error{err}
-						return errs
+						return []error{err}
 					}
 
 					run.state.Releases[i].Values = values
 
 					secrets, err := run.state.LoadYAMLForEmbedding(&r, r.Secrets, r.MissingFileHandler, r.ValuesPathPrefix)
 					if err != nil {
-						errs = []error{err}
-						return errs
+						return []error{err}
 					}
 
 					run.state.Releases[i].Secrets = secrets
@@ -717,26 +845,37 @@ func (a *App) PrintState(c StateConfigProvider) error {
 
 			stateYaml, err := run.state.ToYaml()
 			if err != nil {
-				errs = []error{err}
-				return errs
+				return []error{err}
 			}
 
 			sourceFile, err := run.state.FullFilePath()
 			if err != nil {
-				errs = []error{err}
-				return errs
+				return []error{err}
 			}
 			fmt.Printf("---\n#  Source: %s\n\n%+v", sourceFile, stateYaml)
 
-			errs = []error{}
-			return errs
-		})
-
-		if err != nil {
-			errs = append(errs, err)
+			return nil
 		}
 
-		return
+		if c.SkipCharts() {
+			// Apply helmfile.lock versions, which chart preparation would otherwise do.
+			resolved, err := run.state.ResolveDeps()
+			if err != nil {
+				return false, []error{fmt.Errorf("unable to resolve dependencies for %s: %w", run.state.FilePath, err)}
+			}
+			*run.state = *resolved
+			return false, printState()
+		}
+
+		if err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
+			SkipRepos:   true,
+			SkipDeps:    true,
+			Concurrency: 2,
+		}, printState); err != nil {
+			return false, []error{err}
+		}
+
+		return false, nil
 	}, false, false, SetFilter(true))
 }
 
@@ -754,7 +893,14 @@ func (a *App) dag(r *Run) error {
 }
 
 func (a *App) ListReleases(c ListConfigProvider) error {
-	releasesChan := make(chan []*HelmRelease, 100)
+	// Collect the per-state results under a mutex. ForEachState may visit
+	// states concurrently, and a bounded channel that is drained only after the
+	// visit finishes blocks forever once more states carry releases than the
+	// buffer can hold (the previous 100-slot channel deadlocked at 101 states).
+	var (
+		releasesMu sync.Mutex
+		releases   []*HelmRelease
+	)
 
 	err := a.ForEachState(func(run *Run) (_ bool, errs []error) {
 		var stateReleases []*HelmRelease
@@ -762,6 +908,8 @@ func (a *App) ListReleases(c ListConfigProvider) error {
 
 		if !c.SkipCharts() {
 			prepErr := run.WithPreparedCharts("list", state.ChartPrepareOptions{
+				// Note: "list" never prepares charts (see commandsSkipChartPrep in
+				// run.go), so AllowFailedReleases does not apply here.
 				SkipRepos:   true,
 				SkipDeps:    true,
 				Concurrency: 2,
@@ -785,19 +933,13 @@ func (a *App) ListReleases(c ListConfigProvider) error {
 		}
 
 		if len(stateReleases) > 0 {
-			releasesChan <- stateReleases
+			releasesMu.Lock()
+			releases = append(releases, stateReleases...)
+			releasesMu.Unlock()
 		}
 
 		return
 	}, false, false, SetFilter(true))
-
-	close(releasesChan)
-
-	// Collect all releases from channel
-	var releases []*HelmRelease
-	for rels := range releasesChan {
-		releases = append(releases, rels...)
-	}
 
 	if err != nil {
 		return err
@@ -899,7 +1041,7 @@ func (a *App) within(dir string, do func() error) error {
 		if appErr != nil {
 			a.Logger.Warnf("%v", appErr)
 		}
-		return fmt.Errorf("failed chaging working directory back to \"%s\": %v", prev, chdirBackErr)
+		return fmt.Errorf("failed changing working directory back to \"%s\": %v", prev, chdirBackErr)
 	}
 
 	return appErr
@@ -915,6 +1057,13 @@ func (a *App) loadDesiredStateFromYamlWithBaseDir(file string, baseDir string, o
 		op = opts[0]
 	}
 
+	// The load span covers remote fetching, rendering, and parsing of one
+	// state file; render/parse spans attach through the loader's traceCtx.
+	loadCtx, loadSpan := telemetry.Tracer(telemetry.ScopeHelmfile).Start(a.spanParentCtx(), "helmfile.load",
+		trace.WithAttributes(attribute.String("helmfile.state_file", file)),
+	)
+	defer loadSpan.End()
+
 	ld := &desiredStateLoader{
 		fs:        a.fs,
 		env:       a.Env,
@@ -923,19 +1072,26 @@ func (a *App) loadDesiredStateFromYamlWithBaseDir(file string, baseDir string, o
 		logger:    a.Logger,
 		remote:    a.remote,
 		baseDir:   baseDir,
+		traceCtx:  loadCtx,
 
-		overrideKubeContext:     a.OverrideKubeContext,
-		overrideHelmBinary:      a.OverrideHelmBinary,
-		overrideKustomizeBinary: a.OverrideKustomizeBinary,
-		enableLiveOutput:        a.EnableLiveOutput,
-		getHelm:                 a.getHelm,
-		valsRuntime:             a.valsRuntime,
+		overrideKubeContext:      a.OverrideKubeContext,
+		overrideHelmBinary:       a.OverrideHelmBinary,
+		overrideKustomizeBinary:  a.OverrideKustomizeBinary,
+		enableLiveOutput:         a.EnableLiveOutput,
+		getHelm:                  a.getHelm,
+		valsRuntime:              a.valsRuntime,
+		valsExcludeSecretRuntime: a.valsExcludeSecretRuntime,
 	}
 
 	st, err := ld.Load(file, op)
 	if err != nil {
 		return nil, err
 	}
+
+	// Per-release spans (pkg/state) parent under the load span.
+	st.SetTraceContext(loadCtx)
+	// Kubedog tracking / buffered helm subprocesses cancel with the app.
+	st.SetCancelContext(a.ctx)
 
 	st.SetKubeconfig(a.Kubeconfig)
 
@@ -982,6 +1138,7 @@ func (a *App) getHelm(st *state.HelmState) (helmexec.Interface, error) {
 			DisableForceUpdate:        a.DisableForceUpdate,
 			EnforcePluginVerification: a.EnforcePluginVerification,
 			HelmOCIPlainHTTP:          a.HelmOCIPlainHTTP,
+			RepoRetry:                 a.RepoRetry,
 		}, a.Logger, kubeconfig, kubectx, &helmexec.ShellRunner{
 			Logger:                     a.Logger,
 			Ctx:                        a.ctx,
@@ -1043,6 +1200,7 @@ func (a *App) processStateFileParallel(relPath string, defOpts LoadOpts, converg
 	}
 
 	st.Selectors = opts.Selectors
+	st.SetRootDir(a.RootHelmfileDir())
 
 	// Track whether any releases matched across nested helmfiles and converge.
 	// Aggregate into a single send to matchChan to avoid overfilling the buffer
@@ -1066,18 +1224,17 @@ func (a *App) processStateFileParallel(relPath string, defOpts LoadOpts, converg
 		return
 	}
 
-	var errs []error
 	CleanWaitGroup.Add(1)
-	var cleanErr error
-	defer func() {
-		defer CleanWaitGroup.Done()
-		cleanErr = context{app: a, st: templated, retainValues: defOpts.RetainValuesFiles}.clean(errs)
-	}()
+	defer CleanWaitGroup.Done()
 
 	processed, errs := converge(templated)
 
+	// Like the sequential path, report a failure to clean up only when nothing
+	// else failed: converge's errors already carry the bad news.
+	cleanErr := context{app: a, st: templated, retainValues: defOpts.RetainValuesFiles}.clean(errs)
+
 	if len(errs) > 0 {
-		errChan <- errs[0]
+		errChan <- aggregateErrors(errs)
 		return
 	}
 	if cleanErr != nil {
@@ -1110,9 +1267,34 @@ func (a *App) processStateFileParallel(relPath string, defOpts LoadOpts, converg
 // which is used to update the caller's noMatchInHelmfiles tracking.
 func (a *App) processNestedHelmfiles(st *state.HelmState, absd, file string, defOpts, opts LoadOpts, converge func(*state.HelmState) (bool, []error), sharedCtx *Context) (bool, error) {
 	anyMatched := false
+	// Parent repo names are constant across sub-helmfiles; compute once for the
+	// "did you mean inherits: [repositories]?" footgun warning. These come from
+	// st.Repositories — the parent's *effective* set, which includes repositories
+	// brought in via bases: or inherits:, not just those declared inline here.
+	parentRepoNames := make([]string, 0, len(st.Repositories))
+	for _, r := range st.Repositories {
+		parentRepoNames = append(parentRepoNames, r.Name)
+	}
 	for i, m := range st.Helmfiles {
 		if subhelmfileSelectorsConflict(a.Selectors, m, a.Logger) {
 			a.Logger.Debugf("skipping subhelmfile %q: CLI selectors %v conflict with subhelmfile selectors %v", m.Path, a.Selectors, m.Selectors)
+			continue
+		}
+
+		// Selectors that govern this sub-tree. Matches the inheritance model:
+		// CLI (parent) selectors flow down when the entry has none of its own
+		// (and explicit-selector-inheritance is off), or when SelectorsInherited
+		// is set; otherwise the entry's own selectors take over. Used both for
+		// the dir-skip decision below and for the nested LoadOpts.
+		var effectiveSelectors []string
+		if (m.Selectors == nil && !isExplicitSelectorInheritanceEnabled()) || m.SelectorsInherited {
+			effectiveSelectors = opts.Selectors
+		} else {
+			effectiveSelectors = m.Selectors
+		}
+
+		if a.skipForDirFilter(absd, m.Path, effectiveSelectors) {
+			a.Logger.Debugf("skipping subhelmfile %q: outside dir= selector scope", m.Path)
 			continue
 		}
 
@@ -1121,11 +1303,32 @@ func (a *App) processNestedHelmfiles(st *state.HelmState, absd, file string, def
 			Environment:       m.Environment,
 			Reverse:           defOpts.Reverse,
 			RetainValuesFiles: defOpts.RetainValuesFiles,
+			Selectors:         effectiveSelectors,
 		}
-		if (m.Selectors == nil && !isExplicitSelectorInheritanceEnabled()) || m.SelectorsInherited {
-			optsForNestedState.Selectors = opts.Selectors
-		} else {
-			optsForNestedState.Selectors = m.Selectors
+
+		if entries := m.Environment.OverrideValues; len(entries) > 0 {
+			storage := state.NewStorage(optsForNestedState.CalleePath, a.Logger, a.fs)
+			loader := state.NewEnvironmentValuesLoader(storage, a.fs, a.Logger, a.remote)
+			handler := state.MissingFileHandlerError
+			parentEnv := st.Env.DeepCopy()
+			values, err := loader.LoadEnvironmentValues(&handler, entries, &parentEnv, a.Env, "")
+			if err != nil {
+				return anyMatched, appError(fmt.Sprintf("in .helmfiles[%d]", i), err)
+			}
+			// Render explicit arguments in the parent's context before passing
+			// them to the child, without inheriting the rest of the parent's values.
+			optsForNestedState.Environment.OverrideValues = []any{values}
+		}
+
+		// Carry parent config requested via `inherits:`, and parent repo names
+		// for the warning, down to the sub-helmfile load path.
+		optsForNestedState.ParentRepoNames = parentRepoNames
+		if len(m.Inherits) > 0 {
+			inherited, err := st.BuildInheritedConfig(m.Inherits)
+			if err != nil {
+				return anyMatched, appError(fmt.Sprintf("in .helmfiles[%d]", i), err)
+			}
+			optsForNestedState.Inherited = inherited
 		}
 
 		if err := a.visitStatesWithContext(m.Path, optsForNestedState, converge, sharedCtx); err != nil {
@@ -1264,6 +1467,7 @@ func (a *App) visitStatesWithContext(fileOrDir string, defOpts LoadOpts, converg
 				}
 
 				st.Selectors = opts.Selectors
+				st.SetRootDir(a.RootHelmfileDir())
 
 				if !opts.Reverse && len(st.Helmfiles) > 0 {
 					matched, err := a.processNestedHelmfiles(st, absd, file, defOpts, opts, converge, sharedCtx)
@@ -1299,7 +1503,7 @@ func (a *App) visitStatesWithContext(fileOrDir string, defOpts LoadOpts, converg
 				processed, errs = converge(templated)
 
 				if len(errs) > 0 {
-					return errs[0]
+					return aggregateErrors(errs)
 				}
 
 				noMatchInHelmfiles = noMatchInHelmfiles && !processed
@@ -1358,12 +1562,32 @@ var (
 	}
 )
 
+// ForEachState iterates over each loaded state file and invokes do.
+//
+// includeNeeds and includeTransitiveNeeds control whether releases reachable
+// via "needs" are un-filtered when SetFilter(true) is used: includeNeeds
+// unmarks only the direct needs (via unmarkNeedsDirectOnly) and takes
+// precedence, while includeTransitiveNeeds unmarks the whole dependency chain
+// (via collectNeedsWithTransitives).
+// Callers that support --include-needs should pass c.IncludeNeeds() and
+// c.IncludeTransitiveNeeds() (the former is true for both --include-needs and
+// --include-transitive-needs) so that chart preparation and early filtering
+// stay consistent. See issue #923.
 func (a *App) ForEachState(do func(*Run) (bool, []error), includeNeeds bool, includeTransitiveNeeds bool, o ...LoadOption) error {
 	ctx := NewContext()
 	err := a.visitStatesWithSelectorsAndRemoteSupportWithContext(a.FileOrDir, func(st *state.HelmState) (bool, []error) {
 		helm, err := a.getHelm(st)
 		if err != nil {
 			return false, []error{err}
+		}
+
+		// Every Run configures its executor for its own state (SetExtraArgs,
+		// SetEnableLiveOutput) while the states of a helmfile.d directory are
+		// processed concurrently, so each Run needs its own copy of the executor.
+		// Executors without Clone (test doubles, third-party implementations)
+		// keep being shared as before.
+		if cloner, ok := helm.(helmexec.Cloner); ok {
+			helm = cloner.Clone()
 		}
 
 		run, err := NewRun(st, helm, &ctx)
@@ -1440,18 +1664,16 @@ func withBatches(purpose string, templated *state.HelmState, batches [][]state.R
 	logger.Debugf("%s %d groups of releases in this order:\n%s", purpose, numBatches, printBatches(batches))
 
 	any := false
+	var allErrs []error
+	blockedByID := map[string]blockedRelease{}
 
 	for i, batch := range batches {
-		var targets []state.ReleaseSpec
-
-		for _, marked := range batch {
-			targets = append(targets, marked.ReleaseSpec)
-		}
+		targets, skippedErrs := filterBlockedReleases(batch, blockedByID, logger)
+		allErrs = append(allErrs, skippedErrs...)
 
 		var releaseIds []string
 		for _, r := range targets {
-			release := r
-			releaseIds = append(releaseIds, state.ReleaseToID(&release))
+			releaseIds = append(releaseIds, state.ReleaseToID(&r))
 		}
 
 		logger.Debugf("%s releases in group %d/%d: %s", purpose, i+1, numBatches, strings.Join(releaseIds, ", "))
@@ -1459,16 +1681,109 @@ func withBatches(purpose string, templated *state.HelmState, batches [][]state.R
 		batchSt := *templated
 		batchSt.Releases = targets
 
-		processed, errs := converge(&batchSt, helm)
+		processed, batchErrs := converge(&batchSt, helm)
+		allErrs = append(allErrs, batchErrs...)
 
-		if len(errs) > 0 {
-			return false, errs
+		if toleratesBatchErrors(batchErrs, blockedByID) {
+			any = any || processed
+			continue
 		}
 
-		any = any || processed
+		return false, allErrs
 	}
 
-	return any, nil
+	return any, allErrs
+}
+
+// blockedRelease remembers a release that failed or was skipped, so that its
+// dependents can be skipped transitively and reported with its plain name
+// (rather than the kubeContext/namespace-qualified `needs` id).
+type blockedRelease struct {
+	release *state.ReleaseSpec
+	err     error
+}
+
+// filterBlockedReleases partitions a batch into the releases that may still be
+// processed and those that must be skipped because one of their `needs`
+// dependencies already failed or was skipped. Skipped releases are recorded in
+// blockedByID (so that their own dependents are skipped transitively) and
+// reported as errors, so that a failed dependency never results in a
+// successful command.
+func filterBlockedReleases(batch []state.Release, blockedByID map[string]blockedRelease, logger *zap.SugaredLogger) ([]state.ReleaseSpec, []error) {
+	var targets []state.ReleaseSpec
+	var skippedErrs []error
+
+	for _, marked := range batch {
+		release := marked.ReleaseSpec
+
+		blocked, ok := firstBlockedDependency(&release, blockedByID)
+		if !ok {
+			targets = append(targets, release)
+			continue
+		}
+
+		skippedErr := fmt.Errorf("release %q was skipped because dependency %q failed: %w", release.Name, blocked.release.Name, blocked.err)
+		skippedErrs = append(skippedErrs, skippedErr)
+		blockedByID[state.ReleaseToID(&release)] = blockedRelease{release: &release, err: skippedErr}
+
+		logger.Warnf("release %q was skipped because dependency %q failed: %v", release.Name, blocked.release.Name, blocked.err)
+	}
+
+	return targets, skippedErrs
+}
+
+// toleratesBatchErrors inspects the errors reported while processing a batch.
+// Each per-release failure is recorded in blockedByID so that its dependents
+// are skipped in subsequent batches. It returns true when every error is a
+// release failure whose release opted in to continueOnError, so that
+// independent branches of the DAG keep being processed. Any other error (a
+// non-release error, or a release failure without continueOnError) is fatal
+// and preserves the historical fail-fast behavior.
+func toleratesBatchErrors(batchErrs []error, blockedByID map[string]blockedRelease) bool {
+	for _, err := range batchErrs {
+		releaseErr := releaseErrorForContinueOnError(err)
+		if releaseErr == nil {
+			return false
+		}
+
+		blockedByID[state.ReleaseToID(releaseErr.ReleaseSpec)] = blockedRelease{release: releaseErr.ReleaseSpec, err: err}
+		if !continueOnErrorEnabled(releaseErr.ReleaseSpec) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func continueOnErrorEnabled(release *state.ReleaseSpec) bool {
+	return release != nil && release.ContinueOnError != nil && *release.ContinueOnError
+}
+
+func firstBlockedDependency(release *state.ReleaseSpec, blockedByID map[string]blockedRelease) (blockedRelease, bool) {
+	for _, need := range release.Needs {
+		if blocked, ok := blockedByID[need]; ok {
+			return blocked, true
+		}
+	}
+
+	return blockedRelease{}, false
+}
+
+// releaseErrorForContinueOnError returns err as a *state.ReleaseError when it
+// is a plain release failure. Non-release errors, and release errors carrying
+// a non-failure code (e.g. the diff "changes detected" exit code 2), are not
+// tolerable failures and must keep failing fast.
+func releaseErrorForContinueOnError(err error) *state.ReleaseError {
+	var releaseErr *state.ReleaseError
+	if !errors.As(err, &releaseErr) {
+		return nil
+	}
+
+	if releaseErr.Code != state.ReleaseErrorCodeFailure {
+		return nil
+	}
+
+	return releaseErr
 }
 
 type Opts struct {
@@ -1476,6 +1791,11 @@ type Opts struct {
 }
 
 func (a *App) visitStatesWithSelectorsAndRemoteSupportWithContext(fileOrDir string, converge func(*state.HelmState) (bool, []error), includeNeeds bool, includeTransitiveNeeds bool, sharedCtx *Context, opt ...LoadOption) error {
+	// Resolve the root helmfile directory anchor for dir= filtering before
+	// any chdir or goroutine fan-out happens further down; it uses the
+	// process CWD at command start, which is the user's intent.
+	a.resolveRootHelmfileDir()
+
 	opts := LoadOpts{
 		Selectors: a.Selectors,
 	}
@@ -1591,7 +1911,24 @@ func (a *App) WrapWithoutSelector(converge func(*state.HelmState, helmexec.Inter
 	}
 }
 
+// spanParentCtx returns the context app-layer spans attach to. Tests
+// construct App literals without a context, so nil falls back to Background
+// (with tracing disabled, span starts are no-ops anyway).
+func (a *App) spanParentCtx() goContext.Context {
+	if a.ctx != nil {
+		return a.ctx
+	}
+	return goContext.Background()
+}
+
 func (a *App) findDesiredStateFiles(specifiedPath string, opts LoadOpts) ([]string, error) {
+	_, span := telemetry.Tracer(telemetry.ScopeHelmfile).Start(a.spanParentCtx(), "helmfile.discover_states",
+		// specifiedPath is captured before Remote.Locate resolves it; it may
+		// be a remote reference carrying credentials in userinfo or query.
+		trace.WithAttributes(attribute.String("helmfile.path", helmexec.RedactedRef(specifiedPath))),
+	)
+	defer span.End()
+
 	path, err := a.remote.Locate(specifiedPath, "states")
 	if err != nil {
 		return nil, fmt.Errorf("locate: %v", err)
@@ -1658,9 +1995,7 @@ func (a *App) findDesiredStateFiles(specifiedPath string, opts LoadOpts) ([]stri
 			return files[j] < files[i]
 		})
 	} else {
-		sort.Slice(files, func(i, j int) bool {
-			return files[i] < files[j]
-		})
+		slices.Sort(files)
 	}
 
 	a.Logger.Debugf("found %d helmfile state files in %s: %s", len(ymlFiles)+len(gotmplFiles), helmfileDir, strings.Join(files, ", "))
@@ -1813,22 +2148,25 @@ func (a *App) apply(r *Run, c ApplyConfigProvider) (bool, bool, []error) {
 	detectedKubeVersion := a.detectKubeVersion(st)
 
 	diffOpts := &state.DiffOpts{
-		Color:                   c.Color(),
-		NoColor:                 c.NoColor(),
-		Context:                 c.Context(),
-		Output:                  c.DiffOutput(),
-		Set:                     c.Set(),
-		SkipCleanup:             c.SkipCleanup(),
-		SkipDiffOnInstall:       c.SkipDiffOnInstall(),
-		ReuseValues:             c.ReuseValues(),
-		ResetValues:             c.ResetValues(),
-		DiffArgs:                c.DiffArgs(),
-		PostRenderer:            c.PostRenderer(),
-		PostRendererArgs:        c.PostRendererArgs(),
-		SkipSchemaValidation:    c.SkipSchemaValidation(),
-		SuppressOutputLineRegex: c.SuppressOutputLineRegex(),
-		TakeOwnership:           c.TakeOwnership(),
-		DetectedKubeVersion:     detectedKubeVersion,
+		Color:                       c.Color(),
+		NoColor:                     c.NoColor(),
+		Context:                     c.Context(),
+		Output:                      c.DiffOutput(),
+		Set:                         c.Set(),
+		SkipCleanup:                 c.SkipCleanup(),
+		SkipDiffOnInstall:           c.SkipDiffOnInstall(),
+		SkipDiffValidationOnInstall: c.SkipDiffValidationOnInstall(),
+		ReuseValues:                 c.ReuseValues(),
+		ResetValues:                 c.ResetValues(),
+		DiffArgs:                    c.DiffArgs(),
+		TemplateArgs:                c.TemplateArgs(),
+		PostRenderer:                c.PostRenderer(),
+		PostRendererArgs:            c.PostRendererArgs(),
+		SkipSchemaValidation:        c.SkipSchemaValidation(),
+		SuppressOutputLineRegex:     c.SuppressOutputLineRegex(),
+		TakeOwnership:               c.TakeOwnership(),
+		ServerSide:                  c.ServerSide(),
+		DetectedKubeVersion:         detectedKubeVersion,
 	}
 
 	infoMsg, releasesToUpdate, releasesToDelete, diffErrs := r.diff(false, detailedExitCode, c, diffOpts)
@@ -1949,12 +2287,19 @@ Do you really want to apply?
 					SyncArgs:             c.SyncArgs(),
 					HideNotes:            c.HideNotes(),
 					TakeOwnership:        c.TakeOwnership(),
+					ServerSide:           c.ServerSide(),
 					SyncReleaseLabels:    c.SyncReleaseLabels(),
 					TrackMode:            c.TrackMode(),
 					TrackTimeout:         c.TrackTimeout(),
 					TrackLogs:            c.TrackLogs(),
+					TrackLogsUntilReady:  c.TrackLogsUntilReady(),
+					TrackFailedLogs:      c.TrackFailedLogs(),
+					TrackLogsInterval:    c.TrackLogsInterval(),
+					HelmStuckGrace:       c.HelmStuckGrace(),
 					TrackFailOnError:     c.TrackFailOnError(),
 					Description:          c.Description(),
+					Color:                c.Color(),
+					NoColor:              c.NoColor(),
 				}
 				return subst.SyncReleases(&affectedReleases, helm, c.Values(), c.Concurrency(), syncOpts)
 			}))
@@ -1965,7 +2310,7 @@ Do you really want to apply?
 		}
 	}
 
-	affectedReleases.DisplayAffectedReleases(c.Logger())
+	affectedReleases.DisplayAffectedReleases(c.Logger(), !c.NoColor())
 
 	for id := range releasesWithNoChange {
 		r := releasesWithNoChange[id]
@@ -2051,7 +2396,7 @@ Do you really want to delete?
 			}
 		}
 	}
-	affectedReleases.DisplayAffectedReleases(c.Logger())
+	affectedReleases.DisplayAffectedReleases(c.Logger(), !c.NoColor())
 	return true, errs
 }
 
@@ -2069,7 +2414,9 @@ func (a *App) detectKubeVersion(st *state.HelmState) string {
 		return ""
 	}
 
-	version, err := cluster.DetectServerVersion(a.Kubeconfig, a.OverrideKubeContext)
+	// Query the cluster the releases target: --kube-context, then the environment's
+	// kubeContext, then helmDefaults.kubeContext, instead of the kubeconfig's current context.
+	version, err := cluster.DetectServerVersion(a.Kubeconfig, st.DefaultKubeContext())
 	if err != nil {
 		// If detection fails, we silently continue - helm-diff will handle it
 		return ""
@@ -2078,10 +2425,13 @@ func (a *App) detectKubeVersion(st *state.HelmState) string {
 	return version
 }
 
-func (a *App) diff(r *Run, c DiffConfigProvider) (*string, bool, bool, []error) {
+// diff diffs the selected releases of r. When summary is not nil, it also
+// returns one summary row per release.
+func (a *App) diff(r *Run, c DiffConfigProvider, summary *state.DiffSummary) (*string, bool, bool, []diffSummaryRow, []error) {
 	var (
 		infoMsg          *string
 		updated, deleted map[string]state.ReleaseSpec
+		rows             []diffSummaryRow
 	)
 
 	ok, errs := a.withNeeds(r, c, true, func(st *state.HelmState) []error {
@@ -2094,21 +2444,25 @@ func (a *App) diff(r *Run, c DiffConfigProvider) (*string, bool, bool, []error) 
 		detectedKubeVersion := a.detectKubeVersion(st)
 
 		opts := &state.DiffOpts{
-			Context:                 c.Context(),
-			Output:                  c.DiffOutput(),
-			Color:                   c.Color(),
-			NoColor:                 c.NoColor(),
-			Set:                     c.Set(),
-			DiffArgs:                c.DiffArgs(),
-			SkipDiffOnInstall:       c.SkipDiffOnInstall(),
-			ReuseValues:             c.ReuseValues(),
-			ResetValues:             c.ResetValues(),
-			PostRenderer:            c.PostRenderer(),
-			PostRendererArgs:        c.PostRendererArgs(),
-			SkipSchemaValidation:    c.SkipSchemaValidation(),
-			SuppressOutputLineRegex: c.SuppressOutputLineRegex(),
-			TakeOwnership:           c.TakeOwnership(),
-			DetectedKubeVersion:     detectedKubeVersion,
+			Context:                     c.Context(),
+			Output:                      c.DiffOutput(),
+			Color:                       c.Color(),
+			NoColor:                     c.NoColor(),
+			Set:                         c.Set(),
+			DiffArgs:                    c.DiffArgs(),
+			TemplateArgs:                c.TemplateArgs(),
+			SkipDiffOnInstall:           c.SkipDiffOnInstall(),
+			SkipDiffValidationOnInstall: c.SkipDiffValidationOnInstall(),
+			ReuseValues:                 c.ReuseValues(),
+			ResetValues:                 c.ResetValues(),
+			PostRenderer:                c.PostRenderer(),
+			PostRendererArgs:            c.PostRendererArgs(),
+			SkipSchemaValidation:        c.SkipSchemaValidation(),
+			SuppressOutputLineRegex:     c.SuppressOutputLineRegex(),
+			TakeOwnership:               c.TakeOwnership(),
+			ServerSide:                  c.ServerSide(),
+			DetectedKubeVersion:         detectedKubeVersion,
+			Summary:                     summary,
 		}
 
 		filtered := &Run{
@@ -2119,10 +2473,14 @@ func (a *App) diff(r *Run, c DiffConfigProvider) (*string, bool, bool, []error) 
 		}
 		infoMsg, updated, deleted, errs = filtered.diff(true, c.DetailedExitcode(), c, opts)
 
+		if summary != nil {
+			rows = diffSummaryRows(st, st.Releases, summary)
+		}
+
 		return errs
 	})
 
-	return infoMsg, ok, len(deleted) > 0 || len(updated) > 0, errs
+	return infoMsg, ok, len(deleted) > 0 || len(updated) > 0, rows, errs
 }
 
 func (a *App) lint(r *Run, c LintConfigProvider) (bool, []error, []error) {
@@ -2333,21 +2691,24 @@ func (a *App) SyncState(r *Run, c SyncConfigProvider) (bool, bool, []error) {
 		if diffC, ok := c.(DiffConfigProvider); ok {
 			detectedKubeVersion := a.detectKubeVersion(st)
 			diffOpts := &state.DiffOpts{
-				Context:                 diffC.Context(),
-				Output:                  diffC.DiffOutput(),
-				Color:                   diffC.Color(),
-				NoColor:                 diffC.NoColor(),
-				Set:                     diffC.Set(),
-				DiffArgs:                diffC.DiffArgs(),
-				SkipDiffOnInstall:       diffC.SkipDiffOnInstall(),
-				ReuseValues:             diffC.ReuseValues(),
-				ResetValues:             diffC.ResetValues(),
-				PostRenderer:            diffC.PostRenderer(),
-				PostRendererArgs:        diffC.PostRendererArgs(),
-				SkipSchemaValidation:    diffC.SkipSchemaValidation(),
-				SuppressOutputLineRegex: diffC.SuppressOutputLineRegex(),
-				TakeOwnership:           diffC.TakeOwnership(),
-				DetectedKubeVersion:     detectedKubeVersion,
+				Context:                     diffC.Context(),
+				Output:                      diffC.DiffOutput(),
+				Color:                       diffC.Color(),
+				NoColor:                     diffC.NoColor(),
+				Set:                         diffC.Set(),
+				DiffArgs:                    diffC.DiffArgs(),
+				TemplateArgs:                diffC.TemplateArgs(),
+				SkipDiffOnInstall:           diffC.SkipDiffOnInstall(),
+				SkipDiffValidationOnInstall: diffC.SkipDiffValidationOnInstall(),
+				ReuseValues:                 diffC.ReuseValues(),
+				ResetValues:                 diffC.ResetValues(),
+				PostRenderer:                diffC.PostRenderer(),
+				PostRendererArgs:            diffC.PostRendererArgs(),
+				SkipSchemaValidation:        diffC.SkipSchemaValidation(),
+				SuppressOutputLineRegex:     diffC.SuppressOutputLineRegex(),
+				TakeOwnership:               diffC.TakeOwnership(),
+				ServerSide:                  diffC.ServerSide(),
+				DetectedKubeVersion:         detectedKubeVersion,
 			}
 			infoMsgPtr, _, _, diffErrs := r.diff(false, diffC.DetailedExitcode(), diffC, diffOpts)
 			if len(diffErrs) > 0 {
@@ -2434,13 +2795,20 @@ Do you really want to sync?
 					SyncArgs:             c.SyncArgs(),
 					HideNotes:            c.HideNotes(),
 					TakeOwnership:        c.TakeOwnership(),
+					ServerSide:           c.ServerSide(),
 					SkipSchemaValidation: c.SkipSchemaValidation(),
 					SyncReleaseLabels:    c.SyncReleaseLabels(),
 					TrackMode:            c.TrackMode(),
 					TrackTimeout:         c.TrackTimeout(),
 					TrackLogs:            c.TrackLogs(),
+					TrackLogsUntilReady:  c.TrackLogsUntilReady(),
+					TrackFailedLogs:      c.TrackFailedLogs(),
+					TrackLogsInterval:    c.TrackLogsInterval(),
+					HelmStuckGrace:       c.HelmStuckGrace(),
 					TrackFailOnError:     c.TrackFailOnError(),
 					Description:          c.Description(),
+					Color:                c.Color(),
+					NoColor:              c.NoColor(),
 				}
 				return subst.SyncReleases(&affectedReleases, helm, c.Values(), c.Concurrency(), syncOpts)
 			}))
@@ -2451,7 +2819,7 @@ Do you really want to sync?
 		}
 	}
 
-	affectedReleases.DisplayAffectedReleases(c.Logger())
+	affectedReleases.DisplayAffectedReleases(c.Logger(), !c.NoColor())
 
 	for id := range releasesWithNoChange {
 		r := releasesWithNoChange[id]
@@ -2490,6 +2858,7 @@ func (a *App) template(r *Run, c TemplateConfigProvider) (bool, []error) {
 			KubeVersion:          c.KubeVersion(),
 			ShowOnly:             c.ShowOnly(),
 			SkipSchemaValidation: c.SkipSchemaValidation(),
+			TemplateArgs:         c.TemplateArgs(),
 		}
 		return st.TemplateReleases(helm, c.OutputDir(), c.Values(), args, c.Concurrency(), c.Validate(), opts)
 	})
@@ -2741,6 +3110,27 @@ func (e *Error) Code() int {
 
 func appError(msg string, err error) *Error {
 	return &Error{msg: msg, Errors: []error{err}}
+}
+
+// aggregateErrors combines multiple errors from processing a state file into a
+// single *Error that renders all of them. Rendering a single error is
+// identical to returning it directly, so aggregating does not change the
+// reported message for the single-error case — but it keeps errors that are
+// not the first one visible, which matters when continueOnError lets multiple
+// releases fail or be skipped within one run.
+func aggregateErrors(errs []error) error {
+	filtered := make([]error, 0, len(errs))
+	for _, err := range errs {
+		if err != nil {
+			filtered = append(filtered, err)
+		}
+	}
+
+	if len(filtered) == 0 {
+		return nil
+	}
+
+	return &Error{Errors: filtered}
 }
 
 func (c context) clean(errs []error) error {

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -24,7 +26,7 @@ type Runner interface {
 	ExecuteStdIn(cmd string, args []string, env map[string]string, stdin io.Reader) ([]byte, error)
 }
 
-// ShellRunner implemention for shell commands
+// ShellRunner implementation for shell commands
 type ShellRunner struct {
 	Dir string
 
@@ -34,28 +36,51 @@ type ShellRunner struct {
 	Ctx    context.Context
 }
 
-// Execute a shell command
+// Execute a shell command. The whole execution is wrapped in one span
+// (helm.exec/os.exec, see span.go); span overhead is nil when telemetry is
+// disabled.
 func (shell ShellRunner) Execute(cmd string, args []string, env map[string]string, enableLiveOutput bool) ([]byte, error) {
+	ctx, span, isHelm := startExecSpan(shell.Ctx, cmd, args)
+	defer span.End()
+
+	start := time.Now()
+	out, err := shell.run(ctx, cmd, args, env, enableLiveOutput)
+	finishExecSpan(span, isHelm, args, start, err)
+	return out, err
+}
+
+func (shell ShellRunner) run(ctx context.Context, cmd string, args []string, env map[string]string, enableLiveOutput bool) ([]byte, error) {
 	preparedCmd := exec.Command(cmd, args...)
 	preparedCmd.Dir = shell.Dir
 	preparedCmd.Env = mergeEnv(os.Environ(), env)
 
 	if !enableLiveOutput {
-		return Output(shell.Ctx, preparedCmd, shell.StripArgsValuesOnExitError, &logWriterGenerator{
+		return Output(ctx, preparedCmd, shell.StripArgsValuesOnExitError, &logWriterGenerator{
 			log: shell.Logger,
 		})
 	} else {
-		return LiveOutput(shell.Ctx, preparedCmd, shell.StripArgsValuesOnExitError, os.Stdout)
+		return LiveOutput(ctx, preparedCmd, shell.StripArgsValuesOnExitError, os.Stdout)
 	}
 }
 
-// Execute a shell command
+// Execute a shell command with the given stdin; wrapped in an exec span like
+// Execute.
 func (shell ShellRunner) ExecuteStdIn(cmd string, args []string, env map[string]string, stdin io.Reader) ([]byte, error) {
+	ctx, span, isHelm := startExecSpan(shell.Ctx, cmd, args)
+	defer span.End()
+
+	start := time.Now()
+	out, err := shell.runStdIn(ctx, cmd, args, env, stdin)
+	finishExecSpan(span, isHelm, args, start, err)
+	return out, err
+}
+
+func (shell ShellRunner) runStdIn(ctx context.Context, cmd string, args []string, env map[string]string, stdin io.Reader) ([]byte, error) {
 	preparedCmd := exec.Command(cmd, args...)
 	preparedCmd.Dir = shell.Dir
 	preparedCmd.Env = mergeEnv(os.Environ(), env)
 	preparedCmd.Stdin = stdin
-	return Output(shell.Ctx, preparedCmd, shell.StripArgsValuesOnExitError, &logWriterGenerator{
+	return Output(ctx, preparedCmd, shell.StripArgsValuesOnExitError, &logWriterGenerator{
 		log: shell.Logger,
 	})
 }
@@ -92,16 +117,19 @@ func Output(ctx context.Context, c *exec.Cmd, stripArgsValuesOnExitError bool, l
 	c.Stdout = io.MultiWriter(append([]io.Writer{&stdout, &combined}, logWriters...)...)
 	c.Stderr = io.MultiWriter(append([]io.Writer{&stderr, &combined}, logWriters...)...)
 
-	var err error
-	ch := make(chan error)
-	go func() {
-		ch <- c.Run()
-	}()
-	select {
-	case err = <-ch:
-	case <-ctx.Done():
-		_ = c.Process.Signal(os.Interrupt)
-		err = <-ch
+	err := c.Start()
+
+	if err == nil {
+		ch := make(chan error)
+		go func() {
+			ch <- c.Wait()
+		}()
+		select {
+		case err = <-ch:
+		case <-ctx.Done():
+			_ = c.Process.Signal(os.Interrupt)
+			err = <-ch
+		}
 	}
 
 	if err != nil {
@@ -187,9 +215,7 @@ func LiveOutput(ctx context.Context, c *exec.Cmd, stripArgsValuesOnExitError boo
 
 func mergeEnv(orig []string, new map[string]string) []string {
 	wanted := env2map(orig)
-	for k, v := range new {
-		wanted[k] = v
-	}
+	maps.Copy(wanted, new)
 	return map2env(wanted)
 }
 

@@ -6,6 +6,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/helmfile/vals"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	ffs "github.com/helmfile/helmfile/pkg/filesystem"
@@ -145,4 +146,42 @@ func TestDAG(t *testing.T) {
 	t.Run("DAG", func(t *testing.T) {
 		testDAG(t, configImpl{})
 	})
+}
+
+func TestPrintDAGState_ReturnsPrepareError(t *testing.T) {
+	files := map[string]string{
+		"/path/to/helmfile.yaml": `
+hooks:
+- events: ["prepare"]
+  command: helmfile-test-no-such-command
+releases:
+- name: logging
+  chart: incubator/raw
+  namespace: kube-system
+`,
+	}
+
+	valsRuntime, err := vals.New(vals.Options{CacheSize: 32})
+	require.NoError(t, err)
+
+	app := appWithFs(&App{
+		OverrideHelmBinary:              DefaultHelmBinary,
+		OverrideKubeContext:             "default",
+		DisableKubeVersionAutoDetection: true,
+		Env:                             "default",
+		Logger:                          newAppTestLogger(),
+		valsRuntime:                     valsRuntime,
+	}, files)
+
+	expectNoCallsToHelm(app)
+
+	var dagErr error
+	out, err := testutil.CaptureStdout(func() {
+		dagErr = app.PrintDAGState(configImpl{})
+	})
+	require.NoError(t, err)
+
+	require.Error(t, dagErr)
+	assert.Contains(t, dagErr.Error(), "hook[helmfile-test-no-such-command]")
+	assert.Empty(t, out)
 }

@@ -3,7 +3,15 @@ package config
 import (
 	"fmt"
 	"slices"
+	"time"
+
+	"github.com/spf13/cobra"
 )
+
+// defaultTrackLogsInterval is the default --track-logs-interval shared by
+// the sync and apply commands. It mirrors kubedog's defaultLogsInterval;
+// keep the two in sync.
+const defaultTrackLogsInterval = 10 * time.Second
 
 // SyncOptions is the options for the build command
 type SyncOptions struct {
@@ -51,6 +59,8 @@ type SyncOptions struct {
 	HideNotes bool
 	// TakeOwnership is the take ownership flag
 	TakeOwnership bool
+	// ServerSide controls the helm 4 --server-side flag. Must be "true", "false", or "auto".
+	ServerSide string
 	// SyncReleaseLabels is the sync release labels flag
 	SyncReleaseLabels bool
 	// TrackMode specifies whether to use 'helm' or 'kubedog' for tracking resources
@@ -59,36 +69,50 @@ type SyncOptions struct {
 	TrackTimeout int
 	// TrackLogs enables log streaming with kubedog
 	TrackLogs bool
+	// TrackLogsUntilReady stops pod log streaming when each pod becomes ready. Requires TrackLogs.
+	TrackLogsUntilReady bool
+	// TrackFailedLogs streams logs only for pods that enter a failed state.
+	TrackFailedLogs bool
+	// TrackLogsInterval is the interval between kubedog log output updates.
+	TrackLogsInterval time.Duration
+	// HelmStuckGrace, when > 0, enables the helm-killer safety valve. See
+	// ReleaseSpec.HelmStuckGrace for details. Value is in seconds.
+	HelmStuckGrace int
 	// TrackFailOnError controls whether kubedog tracking failures cause a non-zero exit code
 	TrackFailOnError bool
 	// Description is the description that will be passed to helm upgrade --description
 	Description string
+	// TemplateArgs are extra args appended to the helm template run by chartify
+	// during chart preparation (e.g. "--dry-run=server" for lookup() support).
+	TemplateArgs string
 
 	// Diff-related options for --interactive mode
-	SuppressOutputLineRegex []string
-	IncludeTests            bool
-	Suppress                []string
-	SuppressSecrets         bool
-	ShowSecrets             bool
-	NoHooks                 bool
-	SuppressDiff            bool
-	SkipDiffOnInstall       bool
-	DiffArgs                string
-	DetailedExitcode        bool
-	StripTrailingCR         bool
-	Context                 int
-	DiffOutput              string
+	SuppressOutputLineRegex     []string
+	IncludeTests                bool
+	Suppress                    []string
+	SuppressSecrets             bool
+	ShowSecrets                 bool
+	NoHooks                     bool
+	SuppressDiff                bool
+	SkipDiffOnInstall           bool
+	SkipDiffValidationOnInstall bool
+	DiffArgs                    string
+	DetailedExitcode            bool
+	StripTrailingCR             bool
+	Context                     int
+	DiffOutput                  string
 }
 
 // NewSyncOptions creates a new Apply
 func NewSyncOptions() *SyncOptions {
-	return &SyncOptions{}
+	return &SyncOptions{TrackLogsInterval: defaultTrackLogsInterval}
 }
 
 // SyncImpl is impl for applyOptions
 type SyncImpl struct {
 	*GlobalImpl
 	*SyncOptions
+	Cmd *cobra.Command
 }
 
 // NewSyncImpl creates a new SyncImpl
@@ -214,6 +238,11 @@ func (t *SyncImpl) TakeOwnership() bool {
 	return t.SyncOptions.TakeOwnership
 }
 
+// ServerSide returns the server-side value.
+func (t *SyncImpl) ServerSide() string {
+	return t.SyncOptions.ServerSide
+}
+
 func (t *SyncImpl) SyncReleaseLabels() bool {
 	return t.SyncOptions.SyncReleaseLabels
 }
@@ -231,6 +260,29 @@ func (t *SyncImpl) TrackTimeout() int {
 // TrackLogs returns the track logs flag.
 func (t *SyncImpl) TrackLogs() bool {
 	return t.SyncOptions.TrackLogs
+}
+
+// TrackLogsUntilReady returns the track-logs-until-ready flag.
+func (t *SyncImpl) TrackLogsUntilReady() bool {
+	return t.SyncOptions.TrackLogsUntilReady
+}
+
+// TrackFailedLogs returns the track-failed-logs flag.
+func (t *SyncImpl) TrackFailedLogs() bool {
+	return t.SyncOptions.TrackFailedLogs
+}
+
+// TrackLogsInterval returns the CLI interval, or zero when the flag was not supplied.
+func (t *SyncImpl) TrackLogsInterval() time.Duration {
+	if t.Cmd != nil && !t.Cmd.Flags().Changed("track-logs-interval") {
+		return 0
+	}
+	return t.SyncOptions.TrackLogsInterval
+}
+
+// HelmStuckGrace returns the helm-stuck-grace value (seconds, 0 = disabled).
+func (t *SyncImpl) HelmStuckGrace() int {
+	return t.SyncOptions.HelmStuckGrace
 }
 
 // TrackFailOnError returns whether kubedog tracking failures should cause a non-zero exit code.
@@ -283,6 +335,11 @@ func (t *SyncImpl) SkipDiffOnInstall() bool {
 	return t.SyncOptions.SkipDiffOnInstall
 }
 
+// SkipDiffValidationOnInstall returns the SkipDiffValidationOnInstall.
+func (t *SyncImpl) SkipDiffValidationOnInstall() bool {
+	return t.SyncOptions.SkipDiffValidationOnInstall
+}
+
 // DiffArgs returns the DiffArgs.
 func (t *SyncImpl) DiffArgs() string {
 	return t.SyncOptions.DiffArgs
@@ -308,10 +365,18 @@ func (t *SyncImpl) DiffOutput() string {
 	return t.SyncOptions.DiffOutput
 }
 
+// TemplateArgs returns extra args to pass to chartify's helm template.
+func (t *SyncImpl) TemplateArgs() string {
+	return t.SyncOptions.TemplateArgs
+}
+
 func (t *SyncImpl) ValidateConfig() error {
 	validTrackModes := []string{"helm", "helm-legacy", "kubedog"}
 	if t.SyncOptions.TrackMode != "" && !slices.Contains(validTrackModes, t.SyncOptions.TrackMode) {
 		return fmt.Errorf("--track-mode must be 'helm', 'helm-legacy', or 'kubedog', got: %s", t.SyncOptions.TrackMode)
+	}
+	if t.SyncOptions.TrackLogsInterval < time.Second {
+		return fmt.Errorf("--track-logs-interval must be at least 1s, got: %s", t.SyncOptions.TrackLogsInterval)
 	}
 	return t.GlobalImpl.ValidateConfig()
 }

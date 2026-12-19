@@ -30,6 +30,14 @@ func TestComplexStruct(t *testing.T) {
 	noExistValueWithDefault, err := get("Bar.baz", "default", obj)
 	require.NoErrorf(t, err, "unexpected error: %v", err)
 	require.Equalf(t, noExistValueWithDefault, "default", "unexpected value for path Bar.baz in %v: expected=default, actual=%v", obj, noExistValueWithDefault)
+
+	pathPastValue, err := get("Bar.foo.baz", obj)
+	require.Errorf(t, err, "expected error but was not occurred")
+	require.Nilf(t, pathPastValue, "expected nil but was not occurred")
+
+	pathPastValueOrNil, err := getOrNil("Bar.foo.baz", obj)
+	require.NoErrorf(t, err, "unexpected error: %v", err)
+	require.Nilf(t, pathPastValueOrNil, "expected nil but was not occurred")
 }
 
 func TestGetSimpleStruct(t *testing.T) {
@@ -170,4 +178,25 @@ func TestGetOrNilMap(t *testing.T) {
 	if v2 != nil {
 		t.Errorf("unexpected value for path Foo.baz in %v: expected=nil, actual=%v", obj, v2)
 	}
+}
+
+func TestGetWithDefaultThroughNilValue(t *testing.T) {
+	obj := map[string]any{
+		"foo": nil,
+	}
+
+	v, err := get("foo.bar", "default", obj)
+	require.NoError(t, err)
+	require.Equal(t, "default", v)
+
+	v, err = get("foo.bar.baz", "default", obj)
+	require.NoError(t, err)
+	require.Equal(t, "default", v)
+
+	_, err = get("foo.bar", obj)
+	require.Error(t, err)
+
+	v, err = getOrNil("foo.bar", obj)
+	require.NoError(t, err)
+	require.Nil(t, v)
 }

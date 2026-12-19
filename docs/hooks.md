@@ -34,9 +34,9 @@ This is the ideal event to execute any commands that may mutate the cluster stat
 `preapply` hooks are triggered before a release is uninstalled, installed, or upgraded as part of `helmfile apply`.
 This is the ideal event to hook into when you are going to use `helmfile apply` for every kind of change. Note that preapply hooks will only run if at least one release has changes to apply. Be sure to make each `preapply` hook command idempotent. Otherwise, rerunning `helmfile apply` on a transient failure may end up either breaking your cluster, or the hook that runs for the second time will never succeed.
 
-`preuninstall` hooks are triggered immediately before a release is uninstalled as part of `helmfile apply`, `helmfile sync`, `helmfile delete`, and `helmfile destroy`.
+`preuninstall` hooks are triggered immediately before a release is uninstalled as part of `helmfile apply`, `helmfile sync`, and `helmfile destroy`.
 
-`postuninstall` hooks are triggered immediately after successful uninstall of a release while running `helmfile apply`, `helmfile sync`, `helmfile delete`, `helmfile destroy`.
+`postuninstall` hooks are triggered immediately after successful uninstall of a release while running `helmfile apply`, `helmfile sync`, `helmfile destroy`.
 
 `postsync` hooks are triggered after each release is synced (installed or upgraded) on the cluster, regardless if the sync was successful or not.
 This is the ideal place to execute any commands that may mutate the cluster state as it will not be run for read-only operations like `lint`, `diff` or `template`.
@@ -120,7 +120,7 @@ Hooks can also be used in combination with small tasks using `kubectl` directly,
 e.g.: in order to install a custom storage class.
 
 In the following example, a specific release depends on a custom storage class.
-Further, all enviroments have a default kube context configured where releases are deployed into.
+Further, all environments have a default kube context configured where releases are deployed into.
 The `.Environment.KubeContext` is used in order to apply / remove the YAML to the correct context depending on the environment.
 
 `environments.yaml`:

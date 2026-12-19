@@ -95,7 +95,8 @@ repositories:
 | `set`/`setString` | list | | Override specific values |
 | `secrets` | list | | Encrypted values files (requires helm-secrets plugin) |
 | `installed` | bool | | Set false to uninstall on sync |
-| `condition` | string | | Values lookup key for filtering releases |
+| `condition` | string | | Direct `true`/`false` or values lookup key ending in `.enabled` for filtering releases |
+| `continueOnError` | bool | false | Continue independent releases after this release fails; dependent releases are skipped and Helmfile still exits non-zero |
 | `wait` | bool | false | Wait for resources to be ready |
 | `waitForJobs` | bool | false | Wait until all Jobs have completed |
 | `timeout` | int | 300 | Operation timeout in seconds |
@@ -112,12 +113,15 @@ repositories:
 | `verifyTemplate` | string | | Templated verify flag |
 | `waitTemplate` | string | | Templated wait flag |
 | `installedTemplate` | string | | Templated installed flag |
+| `conditionTemplate` | string | | Templated condition flag. Must render to boolean. When set with `condition`, the rendered value replaces `condition` |
 | `adopt` | list | | Resources to adopt (passes `--adopt` to Helm) |
 | `forceGoGetter` | bool | false | Force go-getter URL parsing for chart field |
 | `forceNamespace` | string | | Force namespace on all K8s resources |
 | `skipRefresh` | bool | false | Per-release skip for `helm dependency up` |
 | `disableAutoDetectedKubeVersionForDiff` | bool | false | Disable auto-detected kubeVersion for diff |
 | `takeOwnership` | bool | false | Take ownership of existing resources |
+
+`continueOnError` is a release-level orchestration knob only. It lets `sync` and the sync phase of `apply` continue independent releases after one release fails, while still skipping releases that depend on the failure and still returning a non-zero exit code at the end. It does not change Helm's own rollback flags (`atomic`, `rollbackOnFailure`, `cleanupOnFail`) and it does not relax diff or chart-preparation failures.
 
 ### Helm Defaults
 ```yaml
@@ -161,6 +165,7 @@ helmfile init                    # Initialize dependencies (helm, plugins)
 helmfile sync                    # Sync cluster state (helm upgrade --install)
 helmfile apply                   # Apply only when changes detected (diff + sync)
 helmfile diff                    # Show differences before applying
+helmfile doctor                  # AI-assisted diff analysis (summarize + flag risks)
 helmfile destroy                 # Uninstall all releases
 helmfile template                # Render manifests locally
 helmfile lint                    # Lint charts
@@ -177,6 +182,13 @@ helmfile show-dag                # Show release dependency graph (GROUP, RELEASE
 helmfile cache                   # Cache management
 helmfile create                  # Create a helmfile deployment project scaffold
 ```
+
+> **`helmfile doctor`** runs `helmfile diff` and asks an OpenAI-compatible LLM to
+> summarize the changes and flag risks (data loss, security, breaking changes, etc).
+> When no LLM is configured (`HELMFILE_LLM_API_KEY` / `HELMFILE_LLM_MODEL`), it
+> degrades to plain `helmfile diff`. Secrets are always redacted before LLM
+> transmission. Supports `--llm-base-url` / `--llm-model` / `--llm-api-key` flags
+> and a `llm:` block in `helmfile.yaml`. See `helmfile doctor --help` for details.
 
 ### Common Flags
 | Flag | Description |

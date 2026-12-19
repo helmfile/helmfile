@@ -1,0 +1,8 @@
+# The releases installed before `helmfile diff --summary` runs on helmfile.yaml.
+releases:
+  - name: diff-summary-unchanged
+    chart: ../../../charts/httpbin
+  - name: diff-summary-upgraded
+    chart: ../../../charts/httpbin
+  - name: diff-summary-deleted
+    chart: ../../../charts/httpbin

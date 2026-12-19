@@ -330,7 +330,7 @@ length([1,2,3])
 # 3
 ```
 #### log
-`log` returns returns the logarithm of a given number in a given base.
+`log` returns the logarithm of a given number in a given base.
 ```
 log(number, base)
 ```
@@ -691,7 +691,7 @@ yamlencode({array = [1, 2, 3], hello = "world"})
 ```
 #### zipmap
 `zipmap` constructs a map from a list of keys and a corresponding list of values.
-The lenght of each list must be equal
+The length of each list must be equal
 ```
 zipmap(keysList, valuesList)
 ```

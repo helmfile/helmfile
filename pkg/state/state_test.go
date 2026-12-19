@@ -1,23 +1,31 @@
 package state
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/helmfile/vals"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
 
 	"github.com/helmfile/helmfile/pkg/environment"
+	"github.com/helmfile/helmfile/pkg/envvar"
+	"github.com/helmfile/helmfile/pkg/event"
 	"github.com/helmfile/helmfile/pkg/exectest"
 	"github.com/helmfile/helmfile/pkg/filesystem"
 	"github.com/helmfile/helmfile/pkg/helmexec"
 	"github.com/helmfile/helmfile/pkg/testhelper"
+	"github.com/helmfile/helmfile/pkg/yaml"
 )
 
 var logger = helmexec.NewLogger(io.Discard, "warn")
@@ -137,22 +145,16 @@ func TestHelmState_applyDefaultsTo(t *testing.T) {
 		tt := tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				basePath: tt.fields.BaseChartPath,
-				ReleaseSetSpec: ReleaseSetSpec{
-					OverrideNamespace: tt.fields.Namespace,
-					Repositories:      tt.fields.Repositories,
-					Releases:          tt.fields.Releases,
-				},
+				basePath:          tt.fields.BaseChartPath,
+				OverrideNamespace: tt.fields.Namespace,
+				Repositories:      tt.fields.Repositories,
+				Releases:          tt.fields.Releases,
 			}
 			if state.ApplyOverrides(&tt.args.spec); !reflect.DeepEqual(tt.args.spec, tt.want) {
 				t.Errorf("HelmState.ApplyOverrides() = %v, want %v", tt.args.spec, tt.want)
 			}
 		})
 	}
-}
-
-func boolValue(v bool) *bool {
-	return &v
 }
 
 func TestHelmState_flagsForUpgrade(t *testing.T) {
@@ -462,10 +464,12 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 			wantErr: "force and forceConflicts are mutually exclusive (check both releases[].force/forceConflicts and helmDefaults.force/forceConflicts)",
 		},
 		{
-			name: "recreate-pods",
+			name: "recreate-pods-helm3",
 			defaults: HelmSpec{
-				RecreatePods: false,
+				RecreatePods:    false,
+				CreateNamespace: &disable,
 			},
+			version: semver.MustParse("3.10.0"),
 			release: &ReleaseSpec{
 				Chart:        "test/chart",
 				Version:      "0.1",
@@ -480,10 +484,12 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 			},
 		},
 		{
-			name: "recreate-pods-from-default",
+			name: "recreate-pods-from-default-helm3",
 			defaults: HelmSpec{
-				RecreatePods: true,
+				RecreatePods:    true,
+				CreateNamespace: &disable,
 			},
+			version: semver.MustParse("3.10.0"),
 			release: &ReleaseSpec{
 				Chart:        "test/chart",
 				Version:      "0.1",
@@ -497,16 +503,54 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 			},
 		},
 		{
+			name: "recreate-pods-helm4",
+			defaults: HelmSpec{
+				RecreatePods:    false,
+				CreateNamespace: &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:        "test/chart",
+				Version:      "0.1",
+				RecreatePods: &enable,
+				Name:         "test-charts",
+				Namespace:    "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name: "recreate-pods-from-default-helm4",
+			defaults: HelmSpec{
+				RecreatePods:    true,
+				CreateNamespace: &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Version:   "0.1",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
 			name: "wait",
 			defaults: HelmSpec{
 				Wait: false,
 			},
 			release: &ReleaseSpec{
-				Chart:     "test/chart",
-				Version:   "0.1",
-				Wait:      &enable,
-				Name:      "test-charts",
-				Namespace: "test-namespace",
+				Chart:           "test/chart",
+				Version:         "0.1",
+				Wait:            &enable,
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
 			},
 			want: []string{
 				"--version", "0.1",
@@ -520,11 +564,12 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 				WaitForJobs: false,
 			},
 			release: &ReleaseSpec{
-				Chart:       "test/chart",
-				Version:     "0.1",
-				WaitForJobs: &enable,
-				Name:        "test-charts",
-				Namespace:   "test-namespace",
+				Chart:           "test/chart",
+				Version:         "0.1",
+				WaitForJobs:     &enable,
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
 			},
 			want: []string{
 				"--version", "0.1",
@@ -538,11 +583,12 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 				Devel: true,
 			},
 			release: &ReleaseSpec{
-				Chart:     "test/chart",
-				Version:   "0.1",
-				Wait:      &enable,
-				Name:      "test-charts",
-				Namespace: "test-namespace",
+				Chart:           "test/chart",
+				Version:         "0.1",
+				Wait:            &enable,
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
 			},
 			want: []string{
 				"--version", "0.1",
@@ -609,11 +655,12 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 				Timeout: 123,
 			},
 			release: &ReleaseSpec{
-				Chart:     "test/chart",
-				Version:   "0.1",
-				Timeout:   nil,
-				Name:      "test-charts",
-				Namespace: "test-namespace",
+				Chart:           "test/chart",
+				Version:         "0.1",
+				Timeout:         nil,
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
 			},
 			want: []string{
 				"--version", "0.1",
@@ -645,14 +692,17 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 		{
 			name: "atomic",
 			defaults: HelmSpec{
-				Atomic: false,
+				Atomic:          false,
+				CreateNamespace: &disable,
 			},
+			version: semver.MustParse("3.10.0"),
 			release: &ReleaseSpec{
-				Chart:     "test/chart",
-				Version:   "0.1",
-				Atomic:    &enable,
-				Name:      "test-charts",
-				Namespace: "test-namespace",
+				Chart:           "test/chart",
+				Version:         "0.1",
+				Atomic:          &enable,
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
 			},
 			want: []string{
 				"--version", "0.1",
@@ -661,10 +711,33 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 			},
 		},
 		{
+			name: "atomic-helm4",
+			defaults: HelmSpec{
+				Atomic:          false,
+				CreateNamespace: &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:           "test/chart",
+				Version:         "0.1",
+				Atomic:          &enable,
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--rollback-on-failure",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
 			name: "atomic-override-default",
 			defaults: HelmSpec{
-				Atomic: true,
+				Atomic:          true,
+				CreateNamespace: &disable,
 			},
+			version: semver.MustParse("3.10.0"),
 			release: &ReleaseSpec{
 				Chart:     "test/chart",
 				Version:   "0.1",
@@ -680,8 +753,10 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 		{
 			name: "atomic-from-default",
 			defaults: HelmSpec{
-				Atomic: true,
+				Atomic:          true,
+				CreateNamespace: &disable,
 			},
+			version: semver.MustParse("3.10.0"),
 			release: &ReleaseSpec{
 				Chart:     "test/chart",
 				Version:   "0.1",
@@ -695,16 +770,142 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 			},
 		},
 		{
+			name: "atomic-from-default-helm4",
+			defaults: HelmSpec{
+				Atomic:          true,
+				CreateNamespace: &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Version:   "0.1",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--rollback-on-failure",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name: "rollback-on-failure",
+			defaults: HelmSpec{
+				CreateNamespace: &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:             "test/chart",
+				Version:           "0.1",
+				RollbackOnFailure: &enable,
+				ContinueOnError:   &enable,
+				Name:              "test-charts",
+				Namespace:         "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--rollback-on-failure",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name: "rollback-on-failure-from-default",
+			defaults: HelmSpec{
+				RollbackOnFailure: true,
+				CreateNamespace:   &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:           "test/chart",
+				Version:         "0.1",
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--rollback-on-failure",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name: "rollback-on-failure-override-default",
+			defaults: HelmSpec{
+				RollbackOnFailure: true,
+				CreateNamespace:   &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:             "test/chart",
+				Version:           "0.1",
+				RollbackOnFailure: &disable,
+				Name:              "test-charts",
+				Namespace:         "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name: "rollback-on-failure-helm3-error",
+			defaults: HelmSpec{
+				CreateNamespace: &disable,
+			},
+			version: semver.MustParse("3.10.0"),
+			release: &ReleaseSpec{
+				Chart:             "test/chart",
+				Version:           "0.1",
+				RollbackOnFailure: &enable,
+				ContinueOnError:   &enable,
+				Name:              "test-charts",
+				Namespace:         "test-namespace",
+			},
+			wantErr: "rollbackOnFailure requires Helm 4 or greater (set via releases[].rollbackOnFailure or helmDefaults.rollbackOnFailure)",
+		},
+		{
+			name: "rollback-on-failure-from-default-helm3-error",
+			defaults: HelmSpec{
+				RollbackOnFailure: true,
+				CreateNamespace:   &disable,
+			},
+			version: semver.MustParse("3.10.0"),
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Version:   "0.1",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			wantErr: "rollbackOnFailure requires Helm 4 or greater (set via releases[].rollbackOnFailure or helmDefaults.rollbackOnFailure)",
+		},
+		{
+			name: "atomic-and-rollback-on-failure-mutually-exclusive-helm4",
+			defaults: HelmSpec{
+				CreateNamespace: &disable,
+			},
+			version: semver.MustParse("4.0.0"),
+			release: &ReleaseSpec{
+				Chart:             "test/chart",
+				Version:           "0.1",
+				Atomic:            &enable,
+				RollbackOnFailure: &enable,
+				Name:              "test-charts",
+				Namespace:         "test-namespace",
+			},
+			wantErr: "atomic and rollbackOnFailure are mutually exclusive (check both releases[].atomic/rollbackOnFailure and helmDefaults.atomic/rollbackOnFailure)",
+		},
+		{
 			name: "cleanup-on-fail",
 			defaults: HelmSpec{
 				CleanupOnFail: false,
 			},
 			release: &ReleaseSpec{
-				Chart:         "test/chart",
-				Version:       "0.1",
-				CleanupOnFail: &enable,
-				Name:          "test-charts",
-				Namespace:     "test-namespace",
+				Chart:           "test/chart",
+				Version:         "0.1",
+				CleanupOnFail:   &enable,
+				ContinueOnError: &enable,
+				Name:            "test-charts",
+				Namespace:       "test-namespace",
 			},
 			want: []string{
 				"--version", "0.1",
@@ -1280,12 +1481,11 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 		tt := tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				basePath: "./",
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases:     []ReleaseSpec{*tt.release},
-					HelmDefaults: tt.defaults,
-				},
-				valsRuntime: valsRuntime,
+				basePath:     "./",
+				Releases:     []ReleaseSpec{*tt.release},
+				HelmDefaults: tt.defaults,
+				logger:       logger,
+				valsRuntime:  valsRuntime,
 			}
 			helm := &exectest.Helm{
 				Version: tt.version,
@@ -1300,6 +1500,47 @@ func TestHelmState_flagsForUpgrade(t *testing.T) {
 			}
 			if !reflect.DeepEqual(args, tt.want) {
 				t.Errorf("flagsForUpgrade returned = %v, want %v", args, tt.want)
+			}
+		})
+	}
+}
+
+func TestHelmState_flagsForUpgrade_RecreatePodsWarning(t *testing.T) {
+	enable := true
+	disable := false
+	tests := []struct {
+		name     string
+		version  *semver.Version
+		wantWarn bool
+	}{
+		{name: "helm4", version: semver.MustParse("4.0.0"), wantWarn: true},
+		{name: "helm3", version: semver.MustParse("3.10.0"), wantWarn: false},
+	}
+	for i := range tests {
+		tt := tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			release := &ReleaseSpec{
+				Chart:        "test/chart",
+				RecreatePods: &enable,
+				Name:         "test-charts",
+				Namespace:    "test-namespace",
+			}
+			state := &HelmState{
+				basePath:     "./",
+				Releases:     []ReleaseSpec{*release},
+				HelmDefaults: HelmSpec{CreateNamespace: &disable},
+				logger:       helmexec.NewLogger(&logs, "warn"),
+				valsRuntime:  valsRuntime,
+			}
+
+			if _, _, err := state.flagsForUpgrade(&exectest.Helm{Version: tt.version}, release, 0, &SyncOpts{}); err != nil {
+				t.Fatalf("unexpected error flagsForUpgrade: %v", err)
+			}
+
+			warned := strings.Contains(logs.String(), "recreatePods is not supported by Helm 4, ignoring it for release test-charts")
+			if warned != tt.wantWarn {
+				t.Errorf("warning logged = %v, want %v; logs: %q", warned, tt.wantWarn, logs.String())
 			}
 		})
 	}
@@ -1667,6 +1908,87 @@ func TestHelmState_flagsForTemplate(t *testing.T) {
 				"--namespace", "test-namespace",
 			},
 		},
+		{
+			name:    "template-args appended to helm template (issue #1833 lookup support)",
+			version: semver.MustParse("3.10.0"),
+			defaults: HelmSpec{
+				Verify: false,
+			},
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Version:   "0.1",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			templateOpts: TemplateOpts{
+				TemplateArgs: "--dry-run=server --enable-dns",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--dry-run=server",
+				"--enable-dns",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name:    "empty template-args are not appended",
+			version: semver.MustParse("3.10.0"),
+			defaults: HelmSpec{
+				Verify: false,
+			},
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Version:   "0.1",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name:    "helmDefaults.templateArgs used when no CLI template-args",
+			version: semver.MustParse("3.10.0"),
+			defaults: HelmSpec{
+				Verify:       false,
+				TemplateArgs: []string{"--dry-run=server", "--enable-dns"},
+			},
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Version:   "0.1",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--dry-run=server",
+				"--enable-dns",
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name:    "CLI template-args overrides helmDefaults.templateArgs",
+			version: semver.MustParse("3.10.0"),
+			defaults: HelmSpec{
+				Verify:       false,
+				TemplateArgs: []string{"--enable-dns"},
+			},
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Version:   "0.1",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			templateOpts: TemplateOpts{
+				TemplateArgs: "--dry-run=server",
+			},
+			want: []string{
+				"--version", "0.1",
+				"--dry-run=server",
+				"--namespace", "test-namespace",
+			},
+		},
 	}
 	for i := range tests {
 		tt := tests[i]
@@ -1680,14 +2002,12 @@ func TestHelmState_flagsForTemplate(t *testing.T) {
 				environments = make(map[string]EnvironmentSpec)
 			}
 			state := &HelmState{
-				basePath: "./",
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases:     []ReleaseSpec{*tt.release},
-					HelmDefaults: tt.defaults,
-					Environments: environments,
-					Env:          environment.Environment{Name: envName},
-				},
-				valsRuntime: valsRuntime,
+				basePath:     "./",
+				Releases:     []ReleaseSpec{*tt.release},
+				HelmDefaults: tt.defaults,
+				Environments: environments,
+				Env:          environment.Environment{Name: envName},
+				valsRuntime:  valsRuntime,
 			}
 			helm := &exectest.Helm{
 				Version: tt.version,
@@ -1702,6 +2022,96 @@ func TestHelmState_flagsForTemplate(t *testing.T) {
 			}
 			if !reflect.DeepEqual(args, tt.want) {
 				t.Errorf("flagsForUpgrade returned = %v, want %v", args, tt.want)
+			}
+		})
+	}
+}
+
+func TestHelmState_flagsForLint(t *testing.T) {
+	enable := true
+	disable := false
+
+	tests := []struct {
+		name     string
+		defaults HelmSpec
+		release  *ReleaseSpec
+		want     []string
+	}{
+		{
+			name: "skip-schema-validation-from-release",
+			release: &ReleaseSpec{
+				Chart:                "test/chart",
+				Name:                 "test-charts",
+				Namespace:            "test-namespace",
+				SkipSchemaValidation: &enable,
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+				"--skip-schema-validation",
+			},
+		},
+		{
+			name: "skip-schema-validation-from-helmdefaults",
+			defaults: HelmSpec{
+				SkipSchemaValidation: &enable,
+			},
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+				"--skip-schema-validation",
+			},
+		},
+		{
+			name: "release-disables-skip-schema-validation-from-helmdefaults",
+			defaults: HelmSpec{
+				SkipSchemaValidation: &enable,
+			},
+			release: &ReleaseSpec{
+				Chart:                "test/chart",
+				Name:                 "test-charts",
+				Namespace:            "test-namespace",
+				SkipSchemaValidation: &disable,
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+			},
+		},
+		{
+			name: "no-skip-schema-validation",
+			release: &ReleaseSpec{
+				Chart:     "test/chart",
+				Name:      "test-charts",
+				Namespace: "test-namespace",
+			},
+			want: []string{
+				"--namespace", "test-namespace",
+			},
+		},
+	}
+	for i := range tests {
+		tt := tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				basePath:     "./",
+				Releases:     []ReleaseSpec{*tt.release},
+				HelmDefaults: tt.defaults,
+				Env:          environment.Environment{Name: "default"},
+				valsRuntime:  valsRuntime,
+			}
+			helm := &exectest.Helm{
+				Version: semver.MustParse("3.18.6"),
+			}
+
+			args, _, err := state.flagsForLint(helm, tt.release, 0)
+			if err != nil {
+				t.Fatalf("unexpected error flagsForLint: %v", err)
+			}
+			if !reflect.DeepEqual(args, tt.want) {
+				t.Errorf("flagsForLint returned = %v, want %v", args, tt.want)
 			}
 		})
 	}
@@ -2010,9 +2420,7 @@ func TestHelmState_SyncRepos(t *testing.T) {
 				t.Setenv(k, v)
 			}
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Repositories: tt.repos,
-				},
+				Repositories: tt.repos,
 			}
 			if _, _ = state.SyncRepos(tt.helm, map[string]bool{}); !reflect.DeepEqual(tt.helm.Repo, tt.want) {
 				t.Errorf("HelmState.SyncRepos() for [%s] = %v, want %v", tt.name, tt.helm.Repo, tt.want)
@@ -2023,6 +2431,7 @@ func TestHelmState_SyncRepos(t *testing.T) {
 
 func TestHelmState_SyncReleases(t *testing.T) {
 	postRenderer := "foo.sh"
+	t.Setenv("HELMFILE_TEST_SET_PATH", `C:\temp\new`)
 	tests := []struct {
 		name          string
 		releases      []ReleaseSpec
@@ -2063,6 +2472,82 @@ func TestHelmState_SyncReleases(t *testing.T) {
 			wantReleases: []exectest.Release{{Name: "releaseName", Flags: []string{"--set", "someList=a\\,b\\,c", "--set", "json=\\{\"name\": \"john\"\\}", "--reset-values"}}},
 		},
 		{
+			name: "backslash in value",
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+					SetValues: []SetValue{
+						{
+							Name:  "path",
+							Value: `C:\temp\new`,
+						},
+						{
+							Name:  "trailing",
+							Value: `trailing\`,
+						},
+						{
+							Name:  "list",
+							Value: `a\,b`,
+						},
+					},
+				},
+			},
+			helm:         &exectest.Helm{},
+			wantReleases: []exectest.Release{{Name: "releaseName", Flags: []string{"--set", `path=C:\\temp\\new`, "--set", `trailing=trailing\\`, "--set", `list=a\\\,b`, "--reset-values"}}},
+		},
+		{
+			name: "backslash in value list item",
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+					SetValues: []SetValue{
+						{
+							Name:   "list",
+							Values: []any{`z\`, "second"},
+						},
+					},
+				},
+			},
+			helm:         &exectest.Helm{},
+			wantReleases: []exectest.Release{{Name: "releaseName", Flags: []string{"--set", `list={z\\,second}`, "--reset-values"}}},
+		},
+		{
+			name: "backslash in name is kept",
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+					SetValues: []SetValue{
+						{
+							Name:  `a\.b`,
+							Value: "v",
+						},
+					},
+				},
+			},
+			helm:         &exectest.Helm{},
+			wantReleases: []exectest.Release{{Name: "releaseName", Flags: []string{"--set", `a\.b=v`, "--reset-values"}}},
+		},
+		{
+			name: "backslash in env value",
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+					EnvValues: []SetValue{
+						{
+							Name:  "path",
+							Value: "HELMFILE_TEST_SET_PATH",
+						},
+					},
+				},
+			},
+			helm:         &exectest.Helm{},
+			wantReleases: []exectest.Release{{Name: "releaseName", Flags: []string{"--set", `path=C:\\temp\\new`, "--reset-values"}}},
+		},
+		{
 			name: "set single value from file",
 			releases: []ReleaseSpec{
 				{
@@ -2096,7 +2581,7 @@ func TestHelmState_SyncReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name: "foo.bar[0]",
-							Values: []string{
+							Values: []any{
 								"A",
 								"B",
 							},
@@ -2106,6 +2591,26 @@ func TestHelmState_SyncReleases(t *testing.T) {
 			},
 			helm:         &exectest.Helm{},
 			wantReleases: []exectest.Release{{Name: "releaseName", Flags: []string{"--set", "foo.bar[0]={A,B}", "--reset-values"}}},
+		},
+		{
+			name: "set array of map values",
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+					SetValues: []SetValue{
+						{
+							Name: "source.helm.parameters",
+							Values: []any{
+								map[string]any{"name": "demo"},
+								map[string]any{"version": "v2"},
+							},
+						},
+					},
+				},
+			},
+			helm:         &exectest.Helm{},
+			wantReleases: []exectest.Release{{Name: "releaseName", Flags: []string{"--set", "source.helm.parameters={\\{\"name\":\"demo\"\\},\\{\"version\":\"v2\"\\}}", "--reset-values"}}},
 		},
 		{
 			name: "post renderer helm 3",
@@ -2136,9 +2641,7 @@ func TestHelmState_SyncReleases(t *testing.T) {
 		tt := tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
+				Releases:       tt.releases,
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
@@ -2171,7 +2674,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 	tests := []struct {
 		name          string
 		release       ReleaseSpec
-		listResult    string
+		listResult    helmexec.HelmReleaseOutput
 		expectedError string
 	}{
 		{
@@ -2180,7 +2683,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 				Name:  "foo",
 				Chart: "../../foo-bar",
 			},
-			listResult:    ``,
+			listResult:    helmexec.HelmReleaseOutput{},
 			expectedError: ``,
 		},
 		{
@@ -2189,8 +2692,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 				Name:  "foo",
 				Chart: "../../foo-bar",
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-2.0.4	0.1.0      	default`,
+			listResult:    helmexec.HelmReleaseOutput{Chart: "foo-bar-2.0.4", Status: "deployed"},
 			expectedError: ``,
 		},
 		{
@@ -2200,8 +2702,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 				Chart:     "../../foo-bar",
 				Installed: &no,
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-2.0.4	0.1.0      	default`,
+			listResult:    helmexec.HelmReleaseOutput{Chart: "foo-bar-2.0.4", Status: "deployed"},
 			expectedError: ``,
 		},
 		{
@@ -2211,7 +2712,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 				Chart:  "../../foo-bar",
 				Values: []any{"noexistent.values.yaml"},
 			},
-			listResult:    ``,
+			listResult:    helmexec.HelmReleaseOutput{},
 			expectedError: `failed processing release foo: values file matching "noexistent.values.yaml" does not exist in "."`,
 		},
 		{
@@ -2221,8 +2722,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 				Chart:  "../../foo-bar",
 				Values: []any{"noexistent.values.yaml"},
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-2.0.4	0.1.0      	default`,
+			listResult:    helmexec.HelmReleaseOutput{Chart: "foo-bar-2.0.4", Status: "deployed"},
 			expectedError: `failed processing release foo: values file matching "noexistent.values.yaml" does not exist in "."`,
 		},
 		{
@@ -2233,8 +2733,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 				Values:    []any{"noexistent.values.yaml"},
 				Installed: &no,
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-2.0.4	0.1.0      	default`,
+			listResult:    helmexec.HelmReleaseOutput{Chart: "foo-bar-2.0.4", Status: "deployed"},
 			expectedError: ``,
 		},
 	}
@@ -2242,10 +2741,8 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 		tt := tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				basePath: ".",
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: []ReleaseSpec{tt.release},
-				},
+				basePath:       ".",
+				Releases:       []ReleaseSpec{tt.release},
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
@@ -2253,7 +2750,7 @@ func TestHelmState_SyncReleases_MissingValuesFileForUndesiredRelease(t *testing.
 			fs := testhelper.NewTestFs(map[string]string{})
 			state = injectFs(state, fs)
 			helm := &exectest.Helm{
-				Lists: map[exectest.ListKey]string{},
+				Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 			}
 			//simulate the helm.list call result
 			helm.Lists[exectest.ListKey{Filter: "^" + tt.release.Name + "$"}] = tt.listResult
@@ -2389,20 +2886,18 @@ func TestHelmState_SyncReleasesAffectedRealeases(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
+				Releases:       tt.releases,
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
 			}
 			helm := &exectest.Helm{
-				Lists: map[exectest.ListKey]string{},
+				Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 			}
 			//simulate the release is already installed
 			for i, release := range tt.releases {
 				if tt.installed != nil && tt.installed[i] {
-					helm.Lists[exectest.ListKey{Filter: "^" + release.Name + "$", Flags: "--uninstalling --deployed --failed --pending"}] = release.Name
+					helm.Lists[exectest.ListKey{Filter: "^" + release.Name + "$", Flags: "--uninstalling --deployed --failed --pending -o yaml"}] = helmexec.HelmReleaseOutput{Chart: release.Name, Status: "deployed"}
 				}
 			}
 
@@ -2492,20 +2987,18 @@ func TestHelmState_SyncReleasesAffectedReleasesWithReinstallIfForbidden(t *testi
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
+				Releases:       tt.releases,
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
 			}
 			helm := &exectest.Helm{
-				Lists: map[exectest.ListKey]string{},
+				Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 			}
 			//simulate the release is already installed
 			for i, release := range tt.releases {
 				if tt.installed != nil && tt.installed[i] {
-					helm.Lists[exectest.ListKey{Filter: "^" + release.Name + "$", Flags: "--uninstalling --deployed --failed --pending"}] = release.Name
+					helm.Lists[exectest.ListKey{Filter: "^" + release.Name + "$", Flags: "--uninstalling --deployed --failed --pending -o yaml"}] = helmexec.HelmReleaseOutput{Chart: release.Name, Status: "deployed"}
 				}
 			}
 
@@ -2551,7 +3044,7 @@ func TestGetDeployedVersion(t *testing.T) {
 	tests := []struct {
 		name             string
 		release          ReleaseSpec
-		listResult       string
+		listResult       helmexec.HelmReleaseOutput
 		installedVersion string
 	}{
 		{
@@ -2560,8 +3053,7 @@ func TestGetDeployedVersion(t *testing.T) {
 				Name:  "foo",
 				Chart: "../../foo-bar",
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-2.0.4	0.1.0      	default`,
+			listResult:       helmexec.HelmReleaseOutput{Chart: "foo-bar-2.0.4", Status: "deployed"},
 			installedVersion: "2.0.4",
 		},
 		{
@@ -2570,8 +3062,7 @@ func TestGetDeployedVersion(t *testing.T) {
 				Name:  "foo-bar",
 				Chart: "registry/foo-bar",
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-1.0.0-alpha.1	0.1.0      	default`,
+			listResult:       helmexec.HelmReleaseOutput{Chart: "foo-bar-1.0.0-alpha.1", Status: "deployed"},
 			installedVersion: "1.0.0-alpha.1",
 		},
 		{
@@ -2580,8 +3071,7 @@ func TestGetDeployedVersion(t *testing.T) {
 				Name:  "foo-bar",
 				Chart: "registry/foo-bar",
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-1.0.0-alpha+001	0.1.0      	default`,
+			listResult:       helmexec.HelmReleaseOutput{Chart: "foo-bar-1.0.0-alpha+001", Status: "deployed"},
 			installedVersion: "1.0.0-alpha+001",
 		},
 		{
@@ -2590,8 +3080,7 @@ func TestGetDeployedVersion(t *testing.T) {
 				Name:  "foo-bar",
 				Chart: "registry/foo-bar",
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo-bar-release	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar-1.0.0-alpha+001	0.1.0      	default`,
+			listResult:       helmexec.HelmReleaseOutput{Chart: "foo-bar-1.0.0-alpha+001", Status: "deployed"},
 			installedVersion: "1.0.0-alpha+001",
 		},
 		{
@@ -2600,33 +3089,106 @@ func TestGetDeployedVersion(t *testing.T) {
 				Name:  "foo",
 				Chart: "../../foo-bar",
 			},
-			listResult: `NAME 	REVISION	UPDATED                 	STATUS  	CHART                      	APP VERSION	NAMESPACE
-										foo	1       	Wed Apr 17 17:39:04 2019	DEPLOYED	foo-bar      	0.1.0      	default`,
+			listResult:       helmexec.HelmReleaseOutput{Chart: "foo-bar", Status: "deployed"},
 			installedVersion: "3.2.0",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: []ReleaseSpec{tt.release},
-				},
+				Releases:       []ReleaseSpec{tt.release},
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
 			}
 
 			helm := &exectest.Helm{
-				Lists: map[exectest.ListKey]string{},
+				Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 			}
 			// simulate the helm.list call result
-			helm.Lists[exectest.ListKey{Filter: "^" + tt.release.Name + "$", Flags: "--uninstalling --deployed --failed --pending"}] = tt.listResult
+			helm.Lists[exectest.ListKey{Filter: "^" + tt.release.Name + "$", Flags: "--uninstalling --deployed --failed --pending -o yaml"}] = tt.listResult
 
 			affectedReleases := AffectedReleases{}
 			state.SyncReleases(&affectedReleases, helm, []string{}, 1)
 
 			if state.Releases[0].installedVersion != tt.installedVersion {
 				t.Errorf("HelmState.TestGetDeployedVersion() failed for [%s] = %v, want %v", tt.name, state.Releases[0].installedVersion, tt.installedVersion)
+			}
+		})
+	}
+}
+
+// historyHelm adds helmexec.ReleaseHistoryReader to exectest.Helm, so that the
+// post-sync version probe takes the `helm history` path instead of `helm list`.
+type historyHelm struct {
+	*exectest.Helm
+	revisions map[string]helmexec.HelmReleaseOutput
+	calls     []string
+}
+
+func (h *historyHelm) LatestRevision(_ helmexec.HelmContext, name string, flags ...string) (helmexec.HelmReleaseOutput, error) {
+	h.calls = append(h.calls, strings.TrimSpace(name+" "+strings.Join(flags, " ")))
+	return h.revisions[name], nil
+}
+
+func TestGetDeployedVersion_PrefersHelmHistory(t *testing.T) {
+	tests := []struct {
+		name             string
+		release          ReleaseSpec
+		revision         helmexec.HelmReleaseOutput
+		installedVersion string
+		wantCall         string
+	}{
+		{
+			name:             "chart version from latest revision",
+			release:          ReleaseSpec{Name: "foo", Chart: "registry/foo-bar", Namespace: "ns"},
+			revision:         helmexec.HelmReleaseOutput{Chart: "foo-bar-1.2.3", Status: "deployed"},
+			installedVersion: "1.2.3",
+			wantCall:         "foo --namespace ns",
+		},
+		{
+			name:             "kube context is passed through",
+			release:          ReleaseSpec{Name: "foo", Chart: "registry/foo-bar", KubeContext: "ctx"},
+			revision:         helmexec.HelmReleaseOutput{Chart: "foo-bar-1.0.0-alpha+001", Status: "deployed"},
+			installedVersion: "1.0.0-alpha+001",
+			wantCall:         "foo --kube-context ctx",
+		},
+		{
+			name:             "falls back to helm show chart",
+			release:          ReleaseSpec{Name: "foo", Chart: "../../foo-bar"},
+			revision:         helmexec.HelmReleaseOutput{Chart: "foo-bar", Status: "deployed"},
+			installedVersion: "3.2.0",
+			wantCall:         "foo",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				Releases:       []ReleaseSpec{tt.release},
+				logger:         logger,
+				valsRuntime:    valsRuntime,
+				RenderedValues: map[string]any{},
+			}
+
+			helm := &historyHelm{
+				// Any `helm list` call fails: the version must come from `helm history`.
+				Helm: &exectest.Helm{
+					Lists:                map[exectest.ListKey]helmexec.HelmReleaseOutput{},
+					FailOnUnexpectedList: true,
+				},
+				revisions: map[string]helmexec.HelmReleaseOutput{tt.release.Name: tt.revision},
+			}
+
+			affectedReleases := AffectedReleases{}
+			if errs := state.SyncReleases(&affectedReleases, helm, []string{}, 1); len(errs) > 0 {
+				t.Fatalf("unexpected sync errors: %v", errs)
+			}
+
+			if got := state.Releases[0].installedVersion; got != tt.installedVersion {
+				t.Errorf("installedVersion = %q, want %q", got, tt.installedVersion)
+			}
+			if want := []string{tt.wantCall}; !reflect.DeepEqual(helm.calls, want) {
+				t.Errorf("LatestRevision calls = %q, want %q", helm.calls, want)
 			}
 		})
 	}
@@ -2709,7 +3271,7 @@ func TestHelmState_DiffReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name: "foo.bar[0]",
-							Values: []string{
+							Values: []any{
 								"A",
 								"B",
 							},
@@ -2727,9 +3289,7 @@ func TestHelmState_DiffReleases(t *testing.T) {
 		tt := tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
+				Releases:       tt.releases,
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
@@ -2750,11 +3310,13 @@ func TestHelmState_DiffFlags(t *testing.T) {
 	disable := false
 
 	tests := []struct {
-		name          string
-		defaults      HelmSpec
-		releases      []ReleaseSpec
-		helm          *exectest.Helm
-		wantDiffFlags []string
+		name             string
+		defaults         HelmSpec
+		stateKubeVersion string
+		releases         []ReleaseSpec
+		helm             *exectest.Helm
+		wantDiffFlags    []string
+		diffOpts         *DiffOpts
 	}{
 		{
 			name:     "release with api version and kubeversion",
@@ -2769,6 +3331,118 @@ func TestHelmState_DiffFlags(t *testing.T) {
 			},
 			helm:          &exectest.Helm{},
 			wantDiffFlags: []string{"--api-versions", "helmfile.test/v1", "--api-versions", "helmfile.test/v2", "--kube-version", "1.21"},
+		},
+		{
+			name:     "detected kubeversion is passed when none is configured",
+			defaults: HelmSpec{},
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: []string{"--kube-version", "1.30.2"},
+		},
+		{
+			name:     "release kubeversion beats the detected kubeversion",
+			defaults: HelmSpec{},
+			releases: []ReleaseSpec{
+				{
+					Name:        "releaseName",
+					Chart:       "foo",
+					KubeVersion: "1.28",
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: []string{"--kube-version", "1.28"},
+		},
+		{
+			name:     "release disableAutoDetectedKubeVersionForDiff=true passes the release kubeversion, not the detected one",
+			defaults: HelmSpec{},
+			releases: []ReleaseSpec{
+				{
+					Name:                                  "releaseName",
+					Chart:                                 "foo",
+					KubeVersion:                           "1.27",
+					DisableAutoDetectedKubeVersionForDiff: &enable,
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: []string{"--kube-version", "1.27"},
+		},
+		{
+			name:             "release disableAutoDetectedKubeVersionForDiff=true passes the top-level kubeversion, not the detected one",
+			defaults:         HelmSpec{},
+			stateKubeVersion: "1.26",
+			releases: []ReleaseSpec{
+				{
+					Name:                                  "releaseName",
+					Chart:                                 "foo",
+					DisableAutoDetectedKubeVersionForDiff: &enable,
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: []string{"--kube-version", "1.26"},
+		},
+		{
+			name:     "release disableAutoDetectedKubeVersionForDiff=true passes no kube-version when none is configured",
+			defaults: HelmSpec{},
+			releases: []ReleaseSpec{
+				{
+					Name:                                  "releaseName",
+					Chart:                                 "foo",
+					DisableAutoDetectedKubeVersionForDiff: &enable,
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: nil,
+		},
+		{
+			name:             "helmDefaults disableAutoDetectedKubeVersionForDiff=true passes the top-level kubeversion, not the detected one",
+			defaults:         HelmSpec{DisableAutoDetectedKubeVersionForDiff: &enable},
+			stateKubeVersion: "1.26",
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: []string{"--kube-version", "1.26"},
+		},
+		{
+			name:     "helmDefaults disableAutoDetectedKubeVersionForDiff=true passes no kube-version when none is configured",
+			defaults: HelmSpec{DisableAutoDetectedKubeVersionForDiff: &enable},
+			releases: []ReleaseSpec{
+				{
+					Name:  "releaseName",
+					Chart: "foo",
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: nil,
+		},
+		{
+			name:     "release disableAutoDetectedKubeVersionForDiff=false overrides helmDefaults=true so the detected kubeversion is passed",
+			defaults: HelmSpec{DisableAutoDetectedKubeVersionForDiff: &enable},
+			releases: []ReleaseSpec{
+				{
+					Name:                                  "releaseName",
+					Chart:                                 "foo",
+					DisableAutoDetectedKubeVersionForDiff: &disable,
+				},
+			},
+			helm:          &exectest.Helm{},
+			diffOpts:      &DiffOpts{DetectedKubeVersion: "1.30.2"},
+			wantDiffFlags: []string{"--kube-version", "1.30.2"},
 		},
 		{
 			name:     "release with kubeversion and plain http which is ignored",
@@ -2827,16 +3501,15 @@ func TestHelmState_DiffFlags(t *testing.T) {
 		tt := tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases:     tt.releases,
-					HelmDefaults: tt.defaults,
-				},
+				Releases:       tt.releases,
+				HelmDefaults:   tt.defaults,
+				KubeVersion:    tt.stateKubeVersion,
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
 			}
 			for j := range tt.releases {
-				flags, _, errs := state.flagsForDiff(tt.helm, &tt.releases[j], false, 1, nil)
+				flags, _, errs := state.flagsForDiff(tt.helm, &tt.releases[j], false, 1, tt.diffOpts)
 				if errs != nil {
 					t.Errorf("unexpected error: %v", errs)
 				}
@@ -2905,9 +3578,7 @@ func TestHelmState_SyncReleasesCleanup(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			numRemovedFiles := 0
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
+				Releases:       tt.releases,
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
@@ -2992,9 +3663,7 @@ func TestHelmState_DiffReleasesCleanup(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			numRemovedFiles := 0
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
+				Releases:       tt.releases,
 				logger:         logger,
 				valsRuntime:    valsRuntime,
 				RenderedValues: map[string]any{},
@@ -3059,31 +3728,29 @@ generated: 2019-05-16T15:42:45.50486+09:00
 	state := &HelmState{
 		basePath: basePath,
 		FilePath: filepath.Join(basePath, "helmfile.yaml"),
-		ReleaseSetSpec: ReleaseSetSpec{
-			Releases: []ReleaseSpec{
-				{
-					Chart: "/example",
-				},
-				{
-					Chart: "./example",
-				},
-				{
-					Chart: "published/deeper",
-				},
-				{
-					Chart:   "stable/envoy",
-					Version: "1.5.0",
-				},
-				{
-					Chart:   "stable/envoy",
-					Version: "1.4.0",
-				},
+		Releases: []ReleaseSpec{
+			{
+				Chart: "/example",
 			},
-			Repositories: []RepositorySpec{
-				{
-					Name: "stable",
-					URL:  "https://kubernetes-charts.storage.googleapis.com",
-				},
+			{
+				Chart: "./example",
+			},
+			{
+				Chart: "published/deeper",
+			},
+			{
+				Chart:   "stable/envoy",
+				Version: "1.5.0",
+			},
+			{
+				Chart:   "stable/envoy",
+				Version: "1.4.0",
+			},
+		},
+		Repositories: []RepositorySpec{
+			{
+				Name: "stable",
+				URL:  "https://kubernetes-charts.storage.googleapis.com",
 			},
 		},
 		tempDir: tempDir,
@@ -3119,37 +3786,203 @@ generated: 2019-05-16T15:42:45.50486+09:00
 	}
 }
 
+func TestHelmState_UpdateDeps_OCIUnderscores(t *testing.T) {
+	helm := &exectest.Helm{
+		UpdateDepsCallbacks: map[string]func(string) error{},
+	}
+
+	var generatedDir string
+	var generatedChartYaml string
+	tempDir := func(dir, prefix string) (string, error) {
+		var err error
+		generatedDir, err = os.MkdirTemp(dir, prefix)
+		if err != nil {
+			return "", err
+		}
+		helm.UpdateDepsCallbacks[generatedDir] = func(string) error {
+			// Read the Chart.yaml that helmfile generated to verify its content
+			chartYamlBytes, readErr := os.ReadFile(filepath.Join(generatedDir, "Chart.yaml"))
+			if readErr == nil {
+				generatedChartYaml = string(chartYamlBytes)
+			}
+			// Simulate helm writing Chart.lock with the basename as dependency name
+			content := []byte(`dependencies:
+- name: example
+  repository: oci://harbor.custom.com/path_with_underscores
+  version: 1.0.0
+digest: sha256:abc123def456
+generated: 2023-08-01T23:04:02Z
+`)
+			return os.WriteFile(filepath.Join(generatedDir, "Chart.lock"), content, 0644)
+		}
+		return generatedDir, nil
+	}
+
+	logger := helmexec.NewLogger(io.Discard, "debug")
+	basePath := filepath.ToSlash(t.TempDir())
+	state := &HelmState{
+		basePath: basePath,
+		FilePath: filepath.Join(basePath, "helmfile.yaml"),
+		Releases: []ReleaseSpec{
+			{
+				Name:      "example",
+				Chart:     "myrepo/path_with_underscores/example",
+				Version:   "1.0.0",
+				Namespace: "myns",
+			},
+		},
+		Repositories: []RepositorySpec{
+			{
+				Name: "myrepo",
+				URL:  "harbor.custom.com",
+				OCI:  true,
+			},
+		},
+		tempDir: tempDir,
+		logger:  logger,
+	}
+
+	fs := testhelper.NewTestFs(map[string]string{})
+	fs.Cwd = basePath
+	state = injectFs(state, fs)
+	errs := state.UpdateDeps(helm, false, false)
+	if len(errs) != 0 {
+		t.Fatalf("HelmState.UpdateDeps() - unexpected %d errors: %v", len(errs), errs)
+	}
+
+	// Verify the generated Chart.yaml has basename as name and path prefix in repository
+	assert.Contains(t, generatedChartYaml, "name: example")
+	assert.Contains(t, generatedChartYaml, "repository: oci://harbor.custom.com/path_with_underscores")
+	// It should NOT contain the full path as the name
+	assert.NotContains(t, generatedChartYaml, "name: path_with_underscores/example")
+
+	// Verify the lock file was written with the correct resolved version
+	resolved, err := state.ResolveDeps()
+	assert.NoError(t, err)
+	assert.Equal(t, "1.0.0", resolved.Releases[0].Version)
+}
+
+func TestHelmState_ResolveDeps_OCIUnderscores_BackwardCompat(t *testing.T) {
+	logger := helmexec.NewLogger(io.Discard, "debug")
+	basePath := filepath.ToSlash(t.TempDir())
+
+	// Old-format lock file using the full path as the dependency name
+	oldLockContent := `version: 0.155.0
+dependencies:
+- name: path_with_underscores/example
+  repository: oci://harbor.custom.com
+  version: 1.0.0
+digest: sha256:abc123
+generated: 2023-08-01T23:04:02Z
+`
+	lockPath := filepath.Join(basePath, "helmfile.lock")
+	err := os.WriteFile(lockPath, []byte(oldLockContent), 0644)
+	require.NoError(t, err)
+
+	state := &HelmState{
+		basePath: basePath,
+		FilePath: filepath.Join(basePath, "helmfile.yaml"),
+		Releases: []ReleaseSpec{
+			{
+				Name:    "example",
+				Chart:   "myrepo/path_with_underscores/example",
+				Version: "1.0.0",
+			},
+		},
+		Repositories: []RepositorySpec{
+			{
+				Name: "myrepo",
+				URL:  "harbor.custom.com",
+				OCI:  true,
+			},
+		},
+		logger: logger,
+	}
+
+	fs := testhelper.NewTestFs(map[string]string{})
+	fs.Cwd = basePath
+	state = injectFs(state, fs)
+
+	resolved, err := state.ResolveDeps()
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0", resolved.Releases[0].Version,
+		"old lock file with full-path name should still resolve via backward-compat fallback")
+}
+
+func TestHelmState_ResolveDeps_SameChartPinnedAndUnpinned(t *testing.T) {
+	logger := helmexec.NewLogger(io.Discard, "debug")
+
+	// What `helmfile deps` writes for the releases below: one entry per distinct
+	// version, in the order of the releases.
+	lockContent := `version: 1.1.0
+dependencies:
+- name: elasticsearch
+  repository: https://helm.elastic.co/
+  version: 7.17.3
+- name: elasticsearch
+  repository: https://helm.elastic.co/
+  version: 8.5.1
+digest: sha256:abc123
+generated: 2024-09-12T20:26:45Z
+`
+
+	state := &HelmState{
+		basePath: "/src",
+		FilePath: "/src/helmfile.yaml",
+		Releases: []ReleaseSpec{
+			{Name: "elasticsearch7", Chart: "elastic/elasticsearch", Version: "7.17.3"},
+			{Name: "elasticsearch8", Chart: "elastic/elasticsearch", Version: "8.5.1"},
+			{Name: "elasticsearchempty", Chart: "elastic/elasticsearch"},
+		},
+		Repositories: []RepositorySpec{
+			{Name: "elastic", URL: "https://helm.elastic.co/"},
+		},
+		logger: logger,
+	}
+
+	fs := testhelper.NewTestFs(map[string]string{
+		"/src/helmfile.lock": lockContent,
+	})
+	fs.Cwd = "/src"
+	state = injectFs(state, fs)
+
+	resolved, err := state.ResolveDeps()
+	require.NoError(t, err)
+	assert.Equal(t, "7.17.3", resolved.Releases[0].Version)
+	assert.Equal(t, "8.5.1", resolved.Releases[1].Version)
+	assert.Equal(t, "8.5.1", resolved.Releases[2].Version,
+		"a release without a version must get the latest locked version, not another release's older pin")
+}
+
 func TestHelmState_ResolveDeps_NoLockFile(t *testing.T) {
 	logger := helmexec.NewLogger(io.Discard, "debug")
 	state := &HelmState{
 		basePath: "/src",
 		FilePath: "/src/helmfile.yaml",
-		ReleaseSetSpec: ReleaseSetSpec{
-			Releases: []ReleaseSpec{
-				{
-					Chart: "./..",
-				},
-				{
-					Chart: "../examples",
-				},
-				{
-					Chart: "../../helmfile",
-				},
-				{
-					Chart: "published",
-				},
-				{
-					Chart: "published/deeper",
-				},
-				{
-					Chart: "stable/envoy",
-				},
+		Releases: []ReleaseSpec{
+			{
+				Chart: "./..",
 			},
-			Repositories: []RepositorySpec{
-				{
-					Name: "stable",
-					URL:  "https://kubernetes-charts.storage.googleapis.com",
-				},
+			{
+				Chart: "../examples",
+			},
+			{
+				Chart: "../../helmfile",
+			},
+			{
+				Chart: "published",
+			},
+			{
+				Chart: "published/deeper",
+			},
+			{
+				Chart: "stable/envoy",
+			},
+		},
+		Repositories: []RepositorySpec{
+			{
+				Name: "stable",
+				URL:  "https://kubernetes-charts.storage.googleapis.com",
 			},
 		},
 		logger: logger,
@@ -3174,33 +4007,31 @@ func TestHelmState_ResolveDeps_NoLockFile_WithCustomLockFile(t *testing.T) {
 	state := &HelmState{
 		basePath: "/src",
 		FilePath: "/src/helmfile.yaml",
-		ReleaseSetSpec: ReleaseSetSpec{
-			LockFile: "custom-lock-file",
-			Releases: []ReleaseSpec{
-				{
-					Chart: "./..",
-				},
-				{
-					Chart: "../examples",
-				},
-				{
-					Chart: "../../helmfile",
-				},
-				{
-					Chart: "published",
-				},
-				{
-					Chart: "published/deeper",
-				},
-				{
-					Chart: "stable/envoy",
-				},
+		LockFile: "custom-lock-file",
+		Releases: []ReleaseSpec{
+			{
+				Chart: "./..",
 			},
-			Repositories: []RepositorySpec{
-				{
-					Name: "stable",
-					URL:  "https://kubernetes-charts.storage.googleapis.com",
-				},
+			{
+				Chart: "../examples",
+			},
+			{
+				Chart: "../../helmfile",
+			},
+			{
+				Chart: "published",
+			},
+			{
+				Chart: "published/deeper",
+			},
+			{
+				Chart: "stable/envoy",
+			},
+		},
+		Repositories: []RepositorySpec{
+			{
+				Name: "stable",
+				URL:  "https://kubernetes-charts.storage.googleapis.com",
 			},
 		},
 		logger: logger,
@@ -3270,7 +4101,7 @@ func TestHelmState_ReleaseStatuses(t *testing.T) {
 					Values: []any{
 						"foo.yaml",
 					},
-					Installed: boolValue(false),
+					Installed: new(false),
 				},
 			},
 			helm:    &exectest.Helm{},
@@ -3281,10 +4112,8 @@ func TestHelmState_ReleaseStatuses(t *testing.T) {
 		tt := tests[i]
 		f := func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
-				logger: logger,
+				Releases: tt.releases,
+				logger:   logger,
 				fs: &filesystem.FileSystem{
 					FileExists: func(f string) (bool, error) {
 						if f != "foo.yaml" {
@@ -3357,10 +4186,8 @@ func TestHelmState_TestReleasesNoCleanUp(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: tt.releases,
-				},
-				logger: logger,
+				Releases: tt.releases,
+				logger:   logger,
 			}
 			errs := state.TestReleases(tt.helm, tt.cleanup, 1, 1)
 			if (errs != nil) != tt.wantErr {
@@ -3381,6 +4208,7 @@ func TestConditionEnabled(t *testing.T) {
 		values    map[string]any
 		want      bool
 		wantErr   bool
+		errMsg    string
 	}{
 		{
 			name:      "enabled",
@@ -3412,6 +4240,7 @@ func TestConditionEnabled(t *testing.T) {
 			},
 			want:    false,
 			wantErr: true,
+			errMsg:  "environment values field 'fooo' not found",
 		},
 		{
 			name:      "missing enabled",
@@ -3431,6 +4260,7 @@ func TestConditionEnabled(t *testing.T) {
 			},
 			want:    false,
 			wantErr: true,
+			errMsg:  "environment values field 'foo' is not a map",
 		},
 		{
 			name:      "foo missing",
@@ -3438,6 +4268,7 @@ func TestConditionEnabled(t *testing.T) {
 			values:    map[string]any{},
 			want:      false,
 			wantErr:   true,
+			errMsg:    "environment values field 'foo' not found",
 		},
 		{
 			name:      "wrong suffix",
@@ -3482,6 +4313,7 @@ func TestConditionEnabled(t *testing.T) {
 			},
 			want:    false,
 			wantErr: true,
+			errMsg:  "environment values field 'rnd42.unknown' not found",
 		},
 		{
 			name:      "nested values invalid type",
@@ -3496,11 +4328,34 @@ func TestConditionEnabled(t *testing.T) {
 			},
 			want:    false,
 			wantErr: true,
+			errMsg:  "environment values field 'rnd42.invalid' is not a map",
 		},
 		{
 			name:      "empty",
 			condition: "",
 			want:      true,
+		},
+		{
+			name:      "condition true literal enabled",
+			condition: "true",
+			values:    map[string]any{},
+			want:      true,
+		},
+		{
+			name:      "condition false literal disabled",
+			condition: "false",
+			values:    map[string]any{},
+			want:      false,
+		},
+		{
+			name:      "condition true literal takes precedence over values lookup",
+			condition: "true",
+			values: map[string]any{
+				"foo": map[string]any{
+					"enabled": false,
+				},
+			},
+			want: true,
 		},
 	}
 	for i := range tests {
@@ -3510,6 +4365,10 @@ func TestConditionEnabled(t *testing.T) {
 			if tt.wantErr {
 				if err == nil {
 					t.Errorf("ConditionEnabled() for %s expected err response", tt.name)
+					return
+				}
+				if tt.errMsg != "" && err.Error() != tt.errMsg {
+					t.Errorf("ConditionEnabled() for %s err = %q, want %q", tt.name, err.Error(), tt.errMsg)
 				}
 				return
 			}
@@ -3521,6 +4380,16 @@ func TestConditionEnabled(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReleaseSpecConditionUnmarshalsBoolLiteral(t *testing.T) {
+	var got ReleaseSpec
+	require.NoError(t, yaml.Unmarshal([]byte("condition: true"), &got))
+	assert.Equal(t, "true", got.Condition)
+
+	enabled, err := ConditionEnabled(got, map[string]any{})
+	require.NoError(t, err)
+	assert.True(t, enabled)
 }
 
 func TestHelmState_NoReleaseMatched(t *testing.T) {
@@ -3558,9 +4427,7 @@ func TestHelmState_NoReleaseMatched(t *testing.T) {
 		tt := tests[i]
 		f := func(t *testing.T) {
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Releases: releases,
-				},
+				Releases:       releases,
 				logger:         logger,
 				RenderedValues: map[string]any{},
 			}
@@ -3594,7 +4461,7 @@ func TestHelmState_Delete(t *testing.T) {
 			name:       "delete wait enabled",
 			deleteWait: true,
 			wantErr:    false,
-			desired:    boolValue(true),
+			desired:    new(true),
 			installed:  true,
 			purge:      false,
 			deleted:    []exectest.Release{{Name: "releaseA", Flags: []string{"--wait"}}},
@@ -3604,7 +4471,7 @@ func TestHelmState_Delete(t *testing.T) {
 			deleteWait:    true,
 			deleteTimeout: 800,
 			wantErr:       false,
-			desired:       boolValue(true),
+			desired:       new(true),
 			installed:     true,
 			purge:         false,
 			deleted:       []exectest.Release{{Name: "releaseA", Flags: []string{"--wait", "--timeout", "800s"}}},
@@ -3612,7 +4479,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "desired and installed (purge=false)",
 			wantErr:   false,
-			desired:   boolValue(true),
+			desired:   new(true),
 			installed: true,
 			purge:     false,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3636,7 +4503,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "desired and installed (purge=true)",
 			wantErr:   false,
-			desired:   boolValue(true),
+			desired:   new(true),
 			installed: true,
 			purge:     true,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3644,7 +4511,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "desired but not installed (purge=false)",
 			wantErr:   false,
-			desired:   boolValue(true),
+			desired:   new(true),
 			installed: false,
 			purge:     false,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3652,7 +4519,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "desired but not installed (purge=true)",
 			wantErr:   false,
-			desired:   boolValue(true),
+			desired:   new(true),
 			installed: false,
 			purge:     true,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3660,7 +4527,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "installed but filtered (purge=false)",
 			wantErr:   false,
-			desired:   boolValue(false),
+			desired:   new(false),
 			installed: true,
 			purge:     false,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3668,7 +4535,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "installed but filtered (purge=true)",
 			wantErr:   false,
-			desired:   boolValue(false),
+			desired:   new(false),
 			installed: true,
 			purge:     true,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3676,7 +4543,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "not installed, and filtered (purge=false)",
 			wantErr:   false,
-			desired:   boolValue(false),
+			desired:   new(false),
 			installed: false,
 			purge:     false,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3684,7 +4551,7 @@ func TestHelmState_Delete(t *testing.T) {
 		{
 			name:      "not installed, and filtered (purge=true)",
 			wantErr:   false,
-			desired:   boolValue(false),
+			desired:   new(false),
 			installed: false,
 			purge:     true,
 			deleted:   []exectest.Release{{Name: "releaseA", Flags: []string{}}},
@@ -3737,23 +4604,21 @@ func TestHelmState_Delete(t *testing.T) {
 				release,
 			}
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: HelmSpec{
-						KubeContext:   tt.defKubeContext,
-						DeleteWait:    tt.deleteWait,
-						DeleteTimeout: tt.deleteTimeout,
-					},
-					Releases: releases,
+				HelmDefaults: HelmSpec{
+					KubeContext:   tt.defKubeContext,
+					DeleteWait:    tt.deleteWait,
+					DeleteTimeout: tt.deleteTimeout,
 				},
+				Releases:       releases,
 				logger:         logger,
 				RenderedValues: map[string]any{},
 			}
 			helm := &exectest.Helm{
-				Lists:   map[exectest.ListKey]string{},
+				Lists:   map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 				Deleted: []exectest.Release{},
 			}
 			if tt.installed {
-				helm.Lists[exectest.ListKey{Filter: "^" + name + "$", Flags: tt.flags}] = name
+				helm.Lists[exectest.ListKey{Filter: "^" + name + "$", Flags: tt.flags}] = helmexec.HelmReleaseOutput{Chart: name, Status: "deployed"}
 			}
 			affectedReleases := AffectedReleases{}
 			errs := state.DeleteReleases(&affectedReleases, helm, 1, tt.purge, "")
@@ -3767,6 +4632,232 @@ func TestHelmState_Delete(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHelmState_DeleteFailedReleases(t *testing.T) {
+	// The hook command does not exist, so the hook fails when its event fires.
+	failingHook := func(evt string) []event.Hook {
+		return []event.Hook{{Events: []string{evt}, Command: "no-such-hook-command"}}
+	}
+
+	tests := []struct {
+		name     string
+		releases []ReleaseSpec
+	}{
+		{
+			name:     "uninstall fails",
+			releases: []ReleaseSpec{{Name: "a-error"}, {Name: "b-error"}, {Name: "c"}},
+		},
+		{
+			name:     "preuninstall hook fails",
+			releases: []ReleaseSpec{{Name: "a", Hooks: failingHook("preuninstall")}, {Name: "b", Hooks: failingHook("preuninstall")}, {Name: "c"}},
+		},
+		{
+			name:     "postuninstall hook fails",
+			releases: []ReleaseSpec{{Name: "a", Hooks: failingHook("postuninstall")}, {Name: "b", Hooks: failingHook("postuninstall")}, {Name: "c"}},
+		},
+	}
+
+	commands := []struct {
+		name   string
+		delete func(st *HelmState, helm helmexec.Interface, ar *AffectedReleases) []error
+	}{
+		{"destroy", func(st *HelmState, helm helmexec.Interface, ar *AffectedReleases) []error {
+			return st.DeleteReleases(ar, helm, 1, true, "")
+		}},
+		{"sync", func(st *HelmState, helm helmexec.Interface, ar *AffectedReleases) []error {
+			return st.DeleteReleasesForSync(ar, helm, 1, "")
+		}},
+	}
+
+	names := func(releases []*ReleaseSpec) []string {
+		var got []string
+		for _, r := range releases {
+			got = append(got, r.Name)
+		}
+		return got
+	}
+
+	for _, cmd := range commands {
+		for _, tt := range tests {
+			t.Run(cmd.name+" "+tt.name, func(t *testing.T) {
+				state := &HelmState{
+					Releases:       tt.releases,
+					logger:         logger,
+					fs:             filesystem.DefaultFileSystem(),
+					RenderedValues: map[string]any{},
+				}
+				ar := AffectedReleases{}
+
+				errs := cmd.delete(state, &exectest.Helm{}, &ar)
+
+				require.Len(t, errs, 2)
+				assert.Equal(t, []string{tt.releases[0].Name, tt.releases[1].Name}, names(ar.DeleteFailed))
+				assert.Empty(t, ar.Failed)
+			})
+		}
+	}
+}
+
+func TestHelmState_DeleteFailedReleasesConcurrently(t *testing.T) {
+	state := &HelmState{
+		Releases: []ReleaseSpec{
+			{Name: "a-error"}, {Name: "b-error"}, {Name: "c-error"}, {Name: "d-error"}, {Name: "e-error"},
+		},
+		logger:         logger,
+		fs:             filesystem.DefaultFileSystem(),
+		RenderedValues: map[string]any{},
+	}
+	ar := AffectedReleases{}
+
+	names := func(releases []*ReleaseSpec) []string {
+		var got []string
+		for _, r := range releases {
+			got = append(got, r.Name)
+		}
+		return got
+	}
+
+	// A concurrency above 1 deletes releases in parallel, like `helmfile
+	// destroy` does with its default, unlimited concurrency.
+	errs := state.DeleteReleases(&ar, &exectest.Helm{}, 3, true, "")
+
+	require.Len(t, errs, 5)
+	assert.ElementsMatch(t, []string{"a-error", "b-error", "c-error", "d-error", "e-error"}, names(ar.DeleteFailed))
+	assert.Empty(t, ar.Deleted)
+	assert.Empty(t, ar.Failed)
+}
+
+// TestHelmState_SyncReleasesUndesiredDeleteFailureReportsDeleteFailed verifies
+// that when SyncReleases uninstalls an `installed: false` release and the
+// uninstall or an uninstall hook fails, the release is reported as a failed deletion
+// (AffectedReleases.DeleteFailed, rendered under "Failed to Delete Releases")
+// rather than as a generic sync failure, matching DeleteReleasesForSync and
+// DeleteReleases.
+func TestHelmState_SyncReleasesUndesiredDeleteFailureReportsDeleteFailed(t *testing.T) {
+	no := false
+	tests := []struct {
+		name          string
+		releases      []ReleaseSpec
+		hookEvent     string
+		helmDeletions int
+	}{
+		{
+			name: "1 removed release fails to uninstall",
+			releases: []ReleaseSpec{
+				{Name: "removed-error", Chart: "foo", Installed: &no},
+			},
+		},
+		{
+			name: "2 removed releases fail to uninstall",
+			releases: []ReleaseSpec{
+				{Name: "a-error", Chart: "foo", Installed: &no},
+				{Name: "b-error", Chart: "foo", Installed: &no},
+			},
+		},
+		{
+			name: "preuninstall hook failures",
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "foo", Installed: &no},
+				{Name: "b", Chart: "foo", Installed: &no},
+			},
+			hookEvent: "preuninstall",
+		},
+		{
+			name: "postuninstall hook failures",
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "foo", Installed: &no},
+				{Name: "b", Chart: "foo", Installed: &no},
+			},
+			hookEvent:     "postuninstall",
+			helmDeletions: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				Releases:       tt.releases,
+				logger:         logger,
+				fs:             filesystem.DefaultFileSystem(),
+				valsRuntime:    valsRuntime,
+				RenderedValues: map[string]any{},
+			}
+			if tt.hookEvent != "" {
+				hookCommand := filepath.Join(t.TempDir(), "no-such-hook-command")
+				for i := range state.Releases {
+					state.Releases[i].Hooks = []event.Hook{{
+						Events: []string{tt.hookEvent}, Command: hookCommand,
+					}}
+				}
+			}
+			helm := &exectest.Helm{
+				Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
+			}
+			// Simulate every release being already installed, so that the
+			// `installed: false` path in SyncReleases attempts to uninstall it.
+			for _, release := range tt.releases {
+				helm.Lists[exectest.ListKey{Filter: "^" + release.Name + "$", Flags: "--uninstalling --deployed --failed --pending -o yaml"}] = helmexec.HelmReleaseOutput{Name: release.Name, Status: "deployed"}
+			}
+
+			names := func(releases []*ReleaseSpec) []string {
+				var got []string
+				for _, r := range releases {
+					got = append(got, r.Name)
+				}
+				return got
+			}
+			wantNames := []string{}
+			for _, r := range tt.releases {
+				wantNames = append(wantNames, r.Name)
+			}
+
+			affectedReleases := AffectedReleases{}
+			errs := state.SyncReleases(&affectedReleases, helm, []string{}, 1)
+
+			require.Len(t, errs, len(tt.releases))
+			assert.ElementsMatch(t, wantNames, names(affectedReleases.DeleteFailed))
+			assert.Empty(t, affectedReleases.Failed)
+			assert.Empty(t, affectedReleases.Deleted)
+			assert.Len(t, helm.Deleted, tt.helmDeletions)
+		})
+	}
+}
+
+// TestHelmState_DeleteReleasesConcurrently verifies that successful
+// concurrent deletions are all recorded in AffectedReleases.Deleted and in
+// exectest.Helm.Deleted without data races under -race, exercising
+// exectest.Helm's DeletedMutex. It is the successful-deletion counterpart of
+// TestHelmState_DeleteFailedReleasesConcurrently, which only uses failing
+// releases.
+func TestHelmState_DeleteReleasesConcurrently(t *testing.T) {
+	state := &HelmState{
+		Releases: []ReleaseSpec{
+			{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"},
+		},
+		logger:         logger,
+		fs:             filesystem.DefaultFileSystem(),
+		RenderedValues: map[string]any{},
+	}
+	ar := AffectedReleases{}
+	helm := &exectest.Helm{DeletedMutex: &sync.Mutex{}}
+
+	names := func(releases []*ReleaseSpec) []string {
+		var got []string
+		for _, r := range releases {
+			got = append(got, r.Name)
+		}
+		return got
+	}
+
+	// A concurrency above 1 deletes releases in parallel, like `helmfile
+	// destroy` does with its default, unlimited concurrency.
+	errs := state.DeleteReleases(&ar, helm, 3, true, "")
+
+	require.Empty(t, errs)
+	assert.ElementsMatch(t, []string{"a", "b", "c", "d", "e"}, names(ar.Deleted))
+	assert.Empty(t, ar.DeleteFailed)
+	assert.Empty(t, ar.Failed)
+	assert.Len(t, helm.Deleted, 5)
 }
 
 func TestDiffpareSyncReleases(t *testing.T) {
@@ -3838,15 +4929,13 @@ func TestDiffpareSyncReleases(t *testing.T) {
 			release,
 		}
 		state := &HelmState{
-			ReleaseSetSpec: ReleaseSetSpec{
-				Releases:     releases,
-				HelmDefaults: *tt.helmDefaults,
-			},
-			logger:      logger,
-			valsRuntime: valsRuntime,
+			Releases:     releases,
+			HelmDefaults: *tt.helmDefaults,
+			logger:       logger,
+			valsRuntime:  valsRuntime,
 		}
 		helm := &exectest.Helm{
-			Lists: map[exectest.ListKey]string{},
+			Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 		}
 		results, es := state.prepareDiffReleases(helm, []string{}, 1, false, false, false, []string{}, false, false, false, tt.diffOptions)
 
@@ -3856,6 +4945,79 @@ func TestDiffpareSyncReleases(t *testing.T) {
 		r := results[0]
 
 		require.Equal(t, tt.flags, r.flags)
+	}
+}
+
+func TestPrepareDiffReleases_SkipDiffValidationOnInstall(t *testing.T) {
+	installedList := helmexec.HelmReleaseOutput{Chart: "foo", Status: "deployed"}
+	listFlags := "--uninstalling --deployed --failed --pending -o yaml"
+
+	tests := []struct {
+		name                        string
+		skipDiffValidationOnInstall bool
+		perReleaseDisableValidation bool
+		installed                   bool
+		wantDisableValidation       bool
+	}{
+		{
+			name:                        "flag-set-not-installed",
+			skipDiffValidationOnInstall: true,
+			installed:                   false,
+			wantDisableValidation:       true,
+		},
+		{
+			name:                        "flag-set-already-installed",
+			skipDiffValidationOnInstall: true,
+			installed:                   true,
+			wantDisableValidation:       false,
+		},
+		{
+			name:                        "flag-not-set-not-installed",
+			skipDiffValidationOnInstall: false,
+			installed:                   false,
+			wantDisableValidation:       false,
+		},
+		{
+			name:                        "per-release-flag-not-installed",
+			perReleaseDisableValidation: true,
+			installed:                   false,
+			wantDisableValidation:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := ReleaseSpec{
+				Name:  "foo",
+				Chart: "stable/foo",
+			}
+			if tt.perReleaseDisableValidation {
+				release.DisableValidationOnInstall = new(true)
+			}
+			st := &HelmState{
+				Releases:     []ReleaseSpec{release},
+				HelmDefaults: HelmSpec{},
+				logger:       logger,
+				valsRuntime:  valsRuntime,
+			}
+			lists := map[exectest.ListKey]helmexec.HelmReleaseOutput{}
+			if tt.installed {
+				lists[exectest.ListKey{Filter: "^foo$", Flags: listFlags}] = installedList
+			}
+			helm := &exectest.Helm{Lists: lists}
+
+			results, errs := st.prepareDiffReleases(helm, []string{}, 1, false, false, false, []string{}, false, false, false, &DiffOpts{
+				SkipDiffValidationOnInstall: tt.skipDiffValidationOnInstall,
+			})
+
+			require.Len(t, errs, 0)
+			require.Len(t, results, 1)
+
+			flags := results[0].flags
+			hasDisableValidation := slices.Contains(flags, "--disable-validation")
+			require.Equal(t, tt.wantDisableValidation, hasDisableValidation,
+				"--disable-validation presence mismatch for case %q; flags: %v", tt.name, flags)
+		})
 	}
 }
 
@@ -3928,15 +5090,13 @@ func TestPrepareSyncReleases(t *testing.T) {
 			release,
 		}
 		state := &HelmState{
-			ReleaseSetSpec: ReleaseSetSpec{
-				Releases:     releases,
-				HelmDefaults: *tt.helmDefaults,
-			},
-			logger:      logger,
-			valsRuntime: valsRuntime,
+			Releases:     releases,
+			HelmDefaults: *tt.helmDefaults,
+			logger:       logger,
+			valsRuntime:  valsRuntime,
 		}
 		helm := &exectest.Helm{
-			Lists: map[exectest.ListKey]string{},
+			Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 		}
 		results, es := state.prepareSyncReleases(helm, []string{}, 1, tt.syncOptions)
 
@@ -3953,7 +5113,7 @@ func TestReverse(t *testing.T) {
 	num := 8
 	st := &HelmState{}
 
-	for i := 0; i < num; i++ {
+	for i := range num {
 		name := fmt.Sprintf("%d", i)
 		st.Helmfiles = append(st.Helmfiles, SubHelmfileSpec{
 			Path: name,
@@ -3965,7 +5125,7 @@ func TestReverse(t *testing.T) {
 
 	st.Reverse()
 
-	for i := 0; i < num; i++ {
+	for i := range num {
 		j := num - 1 - i
 		want := fmt.Sprintf("%d", j)
 
@@ -4144,9 +5304,7 @@ func TestHelmState_SyncRepos_OCI(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			helm := &exectest.Helm{}
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Repositories: tt.repos,
-				},
+				Repositories: tt.repos,
 			}
 			_, err := state.SyncRepos(helm, map[string]bool{})
 			if err != nil {
@@ -4155,6 +5313,78 @@ func TestHelmState_SyncRepos_OCI(t *testing.T) {
 			}
 			if helm.RegistryLoginHost != tt.wantRegistryLoginHost {
 				t.Errorf("RegistryLogin was called with host = %q, want %q", helm.RegistryLoginHost, tt.wantRegistryLoginHost)
+			}
+		})
+	}
+}
+
+func TestHelmState_SyncRepos_OCIOnly(t *testing.T) {
+	tests := []struct {
+		name                  string
+		repos                 []RepositorySpec
+		opts                  []SyncOption
+		wantRegistryLoginHost string
+		wantRepoSet           bool
+	}{
+		{
+			name: "WithOCIOnly logs into OCI registry",
+			repos: []RepositorySpec{
+				{
+					Name:     "ociregistry",
+					URL:      "quay.io/myorg",
+					OCI:      true,
+					Username: "user",
+					Password: "pass",
+				},
+			},
+			opts:                  []SyncOption{WithOCIOnly()},
+			wantRegistryLoginHost: "quay.io",
+			wantRepoSet:           false,
+		},
+		{
+			name: "WithOCIOnly skips non-OCI repo",
+			repos: []RepositorySpec{
+				{
+					Name: "stable",
+					URL:  "https://charts.helm.sh/stable",
+				},
+			},
+			opts:                  []SyncOption{WithOCIOnly()},
+			wantRegistryLoginHost: "",
+			wantRepoSet:           false,
+		},
+		{
+			name: "without options processes non-OCI repo via AddRepo",
+			repos: []RepositorySpec{
+				{
+					Name: "stable",
+					URL:  "https://charts.helm.sh/stable",
+				},
+			},
+			opts:                  nil,
+			wantRegistryLoginHost: "",
+			wantRepoSet:           true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			helm := &exectest.Helm{}
+			state := &HelmState{
+				Repositories: tt.repos,
+			}
+			_, err := state.SyncRepos(helm, map[string]bool{}, tt.opts...)
+			if err != nil {
+				t.Errorf("SyncRepos() error = %v", err)
+				return
+			}
+			if tt.wantRegistryLoginHost != "" && helm.RegistryLoginHost != tt.wantRegistryLoginHost {
+				t.Errorf("RegistryLogin host = %q, want %q", helm.RegistryLoginHost, tt.wantRegistryLoginHost)
+			}
+			if tt.wantRegistryLoginHost == "" && helm.RegistryLoginHost != "" {
+				t.Errorf("RegistryLogin should not have been called, got host = %q", helm.RegistryLoginHost)
+			}
+			if len(helm.Repo) > 0 != tt.wantRepoSet {
+				t.Errorf("AddRepo called = %v, want %v", len(helm.Repo) > 0, tt.wantRepoSet)
 			}
 		})
 	}
@@ -4190,10 +5420,8 @@ func TestGenerateOutputFilePath(t *testing.T) {
 		t.Run(tt.envName, func(t *testing.T) {
 			st := &HelmState{
 				FilePath: tt.envName,
-				ReleaseSetSpec: ReleaseSetSpec{
-					Env: environment.Environment{
-						Name: tt.envName,
-					},
+				Env: environment.Environment{
+					Name: tt.envName,
 				},
 			}
 			ra := &ReleaseSpec{
@@ -4720,13 +5948,11 @@ func TestGenerateChartPath(t *testing.T) {
 		},
 	}
 	st := &HelmState{
-		ReleaseSetSpec: ReleaseSetSpec{
-			Env: environment.Environment{
-				Name: "test-env",
-				Values: map[string]any{
-					"cluster": map[string]any{
-						"name": "my-test-cluster",
-					},
+		Env: environment.Environment{
+			Name: "test-env",
+			Values: map[string]any{
+				"cluster": map[string]any{
+					"name": "my-test-cluster",
 				},
 			},
 		},
@@ -4783,14 +6009,12 @@ func TestGenerateOutputDir(t *testing.T) {
 		t.Run(tt.testName, func(t *testing.T) {
 			st := &HelmState{
 				FilePath: "test.yaml",
-				ReleaseSetSpec: ReleaseSetSpec{
-					Env: environment.Environment{
-						Name:        "test-env",
-						KubeContext: "test-kubecontext",
-						Values: map[string]any{
-							"cluster": map[string]any{
-								"name": "my-test-cluster",
-							},
+				Env: environment.Environment{
+					Name:        "test-env",
+					KubeContext: "test-kubecontext",
+					Values: map[string]any{
+						"cluster": map[string]any{
+							"name": "my-test-cluster",
 						},
 					},
 				},
@@ -4831,6 +6055,51 @@ func TestCommonDiffFlags(t *testing.T) {
 		result := st.commonDiffFlags(false, tt.stripTrailingCR, false, []string{}, false, false, false, &DiffOpts{})
 
 		require.Equal(t, tt.expected, result)
+	}
+}
+
+func TestAppendTakeOwnershipFlagsForDiff(t *testing.T) {
+	pluginsDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(pluginsDir, "diff"), 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(pluginsDir, "diff", "plugin.yaml"),
+		[]byte("name: diff\nversion: 3.11.0\n"),
+		0o600,
+	))
+
+	tests := []struct {
+		name     string
+		defaults *bool
+		release  *bool
+		expected []string
+	}{
+		{
+			name:     "release false overrides helm defaults",
+			defaults: &[]bool{true}[0],
+			release:  &[]bool{false}[0],
+			expected: []string{},
+		},
+		{
+			name:     "take-ownership from helm defaults",
+			defaults: &[]bool{true}[0],
+			expected: []string{"--take-ownership"},
+		},
+		{
+			name:     "no take-ownership when unset",
+			expected: []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &HelmState{
+				HelmDefaults: HelmSpec{TakeOwnership: tt.defaults},
+			}
+			got, err := st.appendTakeOwnershipFlagsForDiff([]string{}, &ReleaseSpec{TakeOwnership: tt.release}, false, pluginsDir)
+
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, got)
+		})
 	}
 }
 
@@ -4997,9 +6266,7 @@ func TestNeedsPlainHttp(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: tt.defaults,
-				},
+				HelmDefaults: tt.defaults,
 			}
 			require.Equal(t, tt.expected, st.needsPlainHttp(tt.release, tt.repo))
 		})
@@ -5043,9 +6310,7 @@ func TestNeedsInsecureSkipTLSVerify(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: tt.defaults,
-				},
+				HelmDefaults: tt.defaults,
 			}
 			require.Equal(t, tt.expected, st.needsInsecureSkipTLSVerify(tt.release, tt.repo))
 		})
@@ -5076,10 +6341,11 @@ func TestHideChartURL(t *testing.T) {
 
 func Test_appendExtraDiffFlags(t *testing.T) {
 	tests := []struct {
-		name          string
-		inputFlags    []string
-		inputOpts     *DiffOpts
-		inputDefaults []string
+		name                  string
+		inputFlags            []string
+		inputOpts             *DiffOpts
+		inputDefaults         []string
+		inputTemplateDefaults []string
 
 		expected []string
 	}{
@@ -5104,15 +6370,53 @@ func Test_appendExtraDiffFlags(t *testing.T) {
 			inputDefaults: []string{"-d=ddd", "non-flag", "--eeee"},
 			expected:      []string{"aaaaa", "-d=ddd", "--eeee"},
 		},
+		{
+			name:       "TemplateArgs are appended after DiffArgs (issue #1833 lookup support)",
+			inputFlags: []string{"aaaaa"},
+			inputOpts: &DiffOpts{
+				DiffArgs:     "-bbbb",
+				TemplateArgs: "--dry-run=server",
+			},
+			expected: []string{"aaaaa", "-bbbb", "--dry-run=server"},
+		},
+		{
+			name:       "TemplateArgs are appended even without DiffArgs",
+			inputFlags: []string{"aaaaa"},
+			inputOpts: &DiffOpts{
+				TemplateArgs: "--dry-run=server --enable-dns",
+			},
+			expected: []string{"aaaaa", "--dry-run=server", "--enable-dns"},
+		},
+		{
+			name:       "Empty TemplateArgs are not appended",
+			inputFlags: []string{"aaaaa"},
+			inputOpts: &DiffOpts{
+				DiffArgs:     "-bbbb",
+				TemplateArgs: "",
+			},
+			expected: []string{"aaaaa", "-bbbb"},
+		},
+		{
+			name:                  "helmDefaults.templateArgs used when no CLI TemplateArgs",
+			inputFlags:            []string{"aaaaa"},
+			inputTemplateDefaults: []string{"--dry-run=server", "--enable-dns"},
+			expected:              []string{"aaaaa", "--dry-run=server", "--enable-dns"},
+		},
+		{
+			name:                  "CLI TemplateArgs overrides helmDefaults.templateArgs",
+			inputFlags:            []string{"aaaaa"},
+			inputOpts:             &DiffOpts{TemplateArgs: "--dry-run=server"},
+			inputTemplateDefaults: []string{"--enable-dns"},
+			expected:              []string{"aaaaa", "--dry-run=server"},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			result := (&HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: HelmSpec{
-						DiffArgs: test.inputDefaults,
-					},
+				HelmDefaults: HelmSpec{
+					DiffArgs:     test.inputDefaults,
+					TemplateArgs: test.inputTemplateDefaults,
 				},
 			}).appendExtraDiffFlags(test.inputFlags, test.inputOpts)
 			if !reflect.DeepEqual(result, test.expected) {
@@ -5152,15 +6456,20 @@ func Test_appendExtraSyncFlags(t *testing.T) {
 			inputDefaults: []string{"-d=ddd", "non-flag", "--eeee"},
 			expected:      []string{"aaaaa", "-d=ddd", "--eeee"},
 		},
+		{
+			name: "Preserve an explicitly empty flag value",
+			inputOpts: &SyncOpts{
+				SyncArgs: "--description= --wait",
+			},
+			expected: []string{"--description=", "--wait"},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			result := (&HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: HelmSpec{
-						SyncArgs: test.inputDefaults,
-					},
+				HelmDefaults: HelmSpec{
+					SyncArgs: test.inputDefaults,
 				},
 			}).appendExtraSyncFlags(test.inputFlags, test.inputOpts)
 			if !reflect.DeepEqual(result, test.expected) {
@@ -5265,10 +6574,8 @@ func TestHelmState_appendApiVersionsFlags(t *testing.T) {
 				test.flags = []string{}
 			}
 			state := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					KubeVersion: test.stateKubeVersion,
-					ApiVersions: test.stateApiVersion,
-				},
+				KubeVersion: test.stateKubeVersion,
+				ApiVersions: test.stateApiVersion,
 			}
 			r := &ReleaseSpec{
 				KubeVersion: test.releaseKubeVersion,
@@ -5344,6 +6651,386 @@ func TestGetOCIChartPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIsVersionConstraint checks the semver-parser-based constraint detector.
+// Exact semvers (including with a "v" prefix, prerelease metadata that may
+// contain "x", or build metadata that may contain "x") are not constraints.
+// Anything the Masterminds/semver parser accepts as a constraint — operator
+// forms AND wildcard segment forms (1.x, 1.X) — is a constraint. Values that
+// are neither (empty, "latest", junk) return false: helm handles those
+// separately elsewhere.
+func TestIsVersionConstraint(t *testing.T) {
+	tests := []struct {
+		version string
+		want    bool
+	}{
+		// exact versions — never constraints
+		{"1.0.1", false},
+		{"v1.0.1", false},
+		{"1.0.0-rc.1", false},
+		{"1.0.0+build.1", false},
+		// exact versions where "x" appears in prerelease or build metadata:
+		// must NOT be misclassified as wildcard constraints
+		{"1.0.0-alpha.x", false},
+		{"1.0.0+x", false},
+		{"1.0.0+build.x.1", false},
+		// operator constraints
+		{"~1", true},
+		{"~1.0", true},
+		{"^1", true},
+		{"^2.0.0", true},
+		{"*", true},
+		{">=1.0.0", true},
+		{">=1.0.0 <2.0.0", true}, // whitespace-separated range
+		{">1.0", true},
+		{"<2.0", true},
+		{"!=1.0.0", true},
+		{"1.0.0 || 2.0.0", true},
+		{"1.0.0,2.0.0", true},
+		// wildcard-segment constraints — the case that a character scan missed
+		{"1.x", true},
+		{"1.X", true},
+		{"1.x.x", true},
+		{"1.X.X", true},
+		{"1.2.x", true},
+		{"1.2.X", true},
+		{"v1.x", true},
+		// partial semvers — Masterminds' parser accepts them as versions, but
+		// helm's OCI resolution (registry.GetTagMatchingVersionOrConstraint)
+		// only treats a version string as an exact pin when a registry tag
+		// literally equals it; otherwise "1"/"1.2" float as ranges. They must
+		// therefore be classified as constraints and resolved before caching.
+		{"1", true},
+		{"1.2", true},
+		{"v1.2", true},
+		{"0", true},
+		{"v1", true},
+		// neither a valid version nor a valid constraint — handled elsewhere,
+		// resolver skips them so the raw string keeps flowing to helm.
+		{"", false},
+		{"latest", false},
+		{"not-a-version", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			require.Equal(t, tt.want, isVersionConstraint(tt.version))
+		})
+	}
+}
+
+// TestResolveOCIConstraintVersion exercises the pre-cache constraint resolver.
+// The stubbed helm implementation stands in for `helm show chart ... --version
+// <constraint>` and returns whatever Chart.yaml version the test wants; the
+// resolver must forward the returned version back to the caller so downstream
+// cache-key derivation uses the concrete tag rather than the raw constraint.
+func TestResolveOCIConstraintVersion(t *testing.T) {
+	const (
+		releaseName     = "app"
+		chartRef        = "myrepo/app"
+		qualified       = "registry.example.com/charts/app"
+		resolvedVersion = "1.0.1"
+	)
+	baseRepositories := []RepositorySpec{
+		{Name: "myrepo", URL: "registry.example.com/charts", OCI: true},
+	}
+
+	newState := func(defaults HelmSpec) *HelmState {
+		return &HelmState{
+			HelmDefaults: defaults,
+			Repositories: baseRepositories,
+			logger:       logger,
+			valsRuntime:  valsRuntime,
+		}
+	}
+
+	trueVal := true
+	falseVal := false
+
+	tests := []struct {
+		name             string
+		defaults         HelmSpec
+		release          ReleaseSpec
+		qualifiedRef     string
+		version          string
+		stubbedResolved  string
+		stubbedErr       error
+		expectHelmCalled bool
+		expectVersion    string
+		expectChanged    bool
+		expectErr        bool
+	}{
+		{
+			name:             "constraint resolves to concrete version",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "~1"},
+			qualifiedRef:     qualified,
+			version:          "~1",
+			stubbedResolved:  resolvedVersion,
+			expectHelmCalled: true,
+			expectVersion:    resolvedVersion,
+			expectChanged:    true,
+		},
+		{
+			// Wildcard-segment constraint has no operator character but must
+			// still be detected as a constraint and resolved (regression
+			// coverage for the semver-parser-based isVersionConstraint fix).
+			name:             "wildcard segment constraint resolves to concrete version",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "1.x"},
+			qualifiedRef:     qualified,
+			version:          "1.x",
+			stubbedResolved:  resolvedVersion,
+			expectHelmCalled: true,
+			expectVersion:    resolvedVersion,
+			expectChanged:    true,
+		},
+		{
+			// Partial semver ("1.2") parses as a version but floats as a range
+			// in helm's OCI tag matching, so it must also be resolved.
+			name:             "partial version resolves to concrete version",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "1.2"},
+			qualifiedRef:     qualified + ":1.2",
+			version:          "1.2",
+			stubbedResolved:  resolvedVersion,
+			expectHelmCalled: true,
+			expectVersion:    resolvedVersion,
+			expectChanged:    true,
+		},
+		{
+			name:             "exact version bypasses resolver",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: resolvedVersion},
+			qualifiedRef:     qualified + ":" + resolvedVersion,
+			version:          resolvedVersion,
+			expectHelmCalled: false,
+			expectVersion:    resolvedVersion,
+			expectChanged:    false,
+		},
+		{
+			name:             "empty version bypasses resolver",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef},
+			qualifiedRef:     qualified,
+			version:          "",
+			expectHelmCalled: false,
+			expectChanged:    false,
+		},
+		{
+			name:             "digest-pinned ref bypasses resolver even with constraint version",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "~1"},
+			qualifiedRef:     qualified + "@sha256:deadbeef",
+			version:          "~1",
+			expectHelmCalled: false,
+			expectVersion:    "~1",
+			expectChanged:    false,
+		},
+		{
+			name:             "opt-out via HelmDefaults keeps raw constraint",
+			defaults:         HelmSpec{ResolveOCIVersions: &falseVal},
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "~1"},
+			qualifiedRef:     qualified,
+			version:          "~1",
+			expectHelmCalled: false,
+			expectVersion:    "~1",
+			expectChanged:    false,
+		},
+		{
+			name:             "opt-out at release level wins over helmDefaults",
+			defaults:         HelmSpec{ResolveOCIVersions: &trueVal},
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "~1", ResolveOCIVersions: &falseVal},
+			qualifiedRef:     qualified,
+			version:          "~1",
+			expectHelmCalled: false,
+			expectChanged:    false,
+		},
+		{
+			name:             "resolver returns empty version is an error",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "~1"},
+			qualifiedRef:     qualified,
+			version:          "~1",
+			stubbedResolved:  "",
+			expectHelmCalled: true,
+			expectErr:        true,
+		},
+		{
+			name:             "resolver returns same version as constraint reports no change",
+			release:          ReleaseSpec{Name: releaseName, Chart: chartRef, Version: "~1"},
+			qualifiedRef:     qualified,
+			version:          "~1",
+			stubbedResolved:  "~1",
+			expectHelmCalled: true,
+			expectVersion:    "~1",
+			expectChanged:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Several subtests share the same chart+constraint; keep the
+			// in-process resolution memo out of the picture.
+			resetResolvedOCIConstraintsForTest()
+			called := false
+			var gotFlags []string
+			helm := &exectest.Helm{
+				ShowChartWithFlagsFunc: func(chartPath string, flags ...string) (chart.Metadata, error) {
+					called = true
+					gotFlags = flags
+					if tt.stubbedErr != nil {
+						return chart.Metadata{}, tt.stubbedErr
+					}
+					return chart.Metadata{Version: tt.stubbedResolved}, nil
+				},
+			}
+			st := newState(tt.defaults)
+			resolved, changed, err := st.resolveOCIConstraintVersion(&tt.release, helm, tt.qualifiedRef, tt.version)
+
+			require.Equalf(t, tt.expectHelmCalled, called, "helm.ShowChartWithFlags call expectation mismatch")
+			if tt.expectHelmCalled {
+				// The resolver must pass --version <constraint> so helm can
+				// resolve against the registry rather than a cached index.
+				require.Contains(t, gotFlags, "--version")
+				require.Contains(t, gotFlags, tt.version)
+			}
+			if tt.expectErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.expectChanged, changed)
+			if tt.expectVersion != "" {
+				require.Equal(t, tt.expectVersion, resolved)
+			}
+		})
+	}
+}
+
+// TestSkipOCIConstraintResolution checks the tri-state skip logic: the CLI
+// --skip-refresh flag forces skipping; otherwise an explicit per-release
+// skipRefresh wins; otherwise helmDefaults.skipRefresh decides.
+func TestSkipOCIConstraintResolution(t *testing.T) {
+	falseVal, trueVal := false, true
+	tests := []struct {
+		name     string
+		opts     ChartPrepareOptions
+		release  ReleaseSpec
+		defaults HelmSpec
+		want     bool
+	}{
+		{
+			name: "CLI flag forces skip",
+			opts: ChartPrepareOptions{SkipRefresh: true},
+			want: true,
+		},
+		{
+			name: "no flags set resolves",
+			want: false,
+		},
+		{
+			name:    "release-level skipRefresh skips",
+			release: ReleaseSpec{SkipRefresh: &trueVal},
+			want:    true,
+		},
+		{
+			name:     "release-level skipRefresh=false beats helmDefaults=true",
+			release:  ReleaseSpec{SkipRefresh: &falseVal},
+			defaults: HelmSpec{SkipRefresh: true},
+			want:     false,
+		},
+		{
+			name:     "helmDefaults.skipRefresh applies when release is unset",
+			defaults: HelmSpec{SkipRefresh: true},
+			want:     true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &HelmState{HelmDefaults: tt.defaults}
+			require.Equal(t, tt.want, st.skipOCIConstraintResolution(&tt.release, tt.opts))
+		})
+	}
+}
+
+// TestResolveOCIConstraintVersion_Memoized verifies the in-process resolution
+// memo: the second lookup of the same chart+constraint must not hit the
+// registry again, while a different constraint on the same chart is a distinct
+// key and does.
+func TestResolveOCIConstraintVersion_Memoized(t *testing.T) {
+	resetResolvedOCIConstraintsForTest()
+
+	const (
+		repoURL   = "registry.example.com/charts"
+		chartRef  = "myrepo/memo"
+		qualified = repoURL + "/memo"
+	)
+	calls := 0
+	helm := &exectest.Helm{
+		ShowChartWithFlagsFunc: func(_ string, flags ...string) (chart.Metadata, error) {
+			calls++
+			return chart.Metadata{Version: "1.0.1"}, nil
+		},
+	}
+	st := &HelmState{
+		Repositories: []RepositorySpec{{Name: "myrepo", URL: repoURL, OCI: true}},
+		logger:       logger,
+		valsRuntime:  valsRuntime,
+	}
+
+	first, changed, err := st.resolveOCIConstraintVersion(&ReleaseSpec{Name: "app", Chart: chartRef, Version: "~1"}, helm, qualified, "~1")
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "1.0.1", first)
+	require.Equal(t, 1, calls)
+
+	// Same chart+constraint: served from the memo, no second registry call.
+	second, changed, err := st.resolveOCIConstraintVersion(&ReleaseSpec{Name: "app2", Chart: chartRef, Version: "~1"}, helm, qualified, "~1")
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "1.0.1", second)
+	require.Equal(t, 1, calls, "the second lookup must be served from the in-process memo")
+
+	// A different constraint on the same chart is a different memo key.
+	_, _, err = st.resolveOCIConstraintVersion(&ReleaseSpec{Name: "app3", Chart: chartRef, Version: "^1"}, helm, qualified, "^1")
+	require.NoError(t, err)
+	require.Equal(t, 2, calls)
+}
+
+// noOpChartInspector is a helmexec.Interface implementation that intentionally
+// does NOT satisfy helmexec.ChartInspector. It exists to prove that
+// resolveOCIConstraintVersion degrades gracefully when a third-party helm
+// implementation predates the ShowChartWithFlags capability, instead of
+// requiring every downstream mock to grow the new method.
+type noOpChartInspector struct {
+	helmexec.Interface
+}
+
+// TestResolveOCIConstraintVersion_ChartInspectorFallback confirms that a helm
+// implementation lacking the ChartInspector capability causes the resolver to
+// return the raw constraint unchanged with no error, keeping backward
+// compatibility for third-party helmexec.Interface implementations.
+func TestResolveOCIConstraintVersion_ChartInspectorFallback(t *testing.T) {
+	resetResolvedOCIConstraintsForTest()
+	const (
+		repoName  = "myrepo"
+		repoURL   = "registry.example.com/charts"
+		chartRef  = "myrepo/fallbackchart"
+		qualified = "registry.example.com/charts/fallbackchart"
+	)
+	st := &HelmState{
+		Repositories: []RepositorySpec{
+			{Name: repoName, URL: repoURL, OCI: true},
+		},
+		logger:      logger,
+		valsRuntime: valsRuntime,
+	}
+	release := &ReleaseSpec{Name: "fallback", Chart: chartRef, Version: "~1"}
+	helm := &noOpChartInspector{}
+
+	// Sanity: noOpChartInspector satisfies Interface but not ChartInspector.
+	var _ helmexec.Interface = helm
+	_, isInspector := any(helm).(helmexec.ChartInspector)
+	require.False(t, isInspector, "test setup: noOpChartInspector must NOT implement ChartInspector")
+
+	resolved, changed, err := st.resolveOCIConstraintVersion(release, helm, qualified, "~1")
+	require.NoError(t, err)
+	require.False(t, changed, "no ChartInspector capability => must not change version")
+	require.Equal(t, "~1", resolved, "no ChartInspector capability => must return raw constraint")
 }
 
 func TestHelmState_chartOCIFlags(t *testing.T) {
@@ -5459,49 +7146,6 @@ func TestHelmState_chartOCIFlags(t *testing.T) {
 			},
 		},
 		{
-			name: "Verify enabled",
-			spec: &ReleaseSetSpec{
-				Repositories: []RepositorySpec{
-					{
-						Name:   "oci-repo",
-						URL:    "registry/repo-path",
-						OCI:    true,
-						Verify: true,
-					},
-				},
-				Releases: []ReleaseSpec{
-					{
-						Chart: "oci-repo/chartname",
-					},
-				},
-			},
-			expected: []string{
-				"--verify",
-			},
-		},
-		{
-			name: "Keyring enabled",
-			spec: &ReleaseSetSpec{
-				Repositories: []RepositorySpec{
-					{
-						Name:    "oci-repo",
-						URL:     "registry/repo-path",
-						OCI:     true,
-						Keyring: "keyring.pgp",
-					},
-				},
-				Releases: []ReleaseSpec{
-					{
-						Chart: "oci-repo/chartname",
-					},
-				},
-			},
-			expected: []string{
-				"--keyring",
-				"keyring.pgp",
-			},
-		},
-		{
 			name: "PlainHttp enabled",
 			spec: &ReleaseSetSpec{
 				Repositories: []RepositorySpec{
@@ -5559,6 +7203,91 @@ func TestHelmState_chartOCIFlags(t *testing.T) {
 	}
 }
 
+// TestGetOCIChart_VerifyAndKeyringFlags verifies the flags helmfile hands to
+// `helm chart pull` for an OCI release: the repository's verify/keyring are
+// passed once, and the release's own settings take precedence over them, as
+// they already do for non-OCI charts in flagsForUpgrade. A constraint version
+// also exercises the `helm show chart` round-trip, which builds its flags the
+// same way.
+func TestGetOCIChart_VerifyAndKeyringFlags(t *testing.T) {
+	tests := []struct {
+		name           string
+		repoVerify     bool
+		repoKeyring    string
+		releaseVerify  *bool
+		releaseKeyring string
+		version        string
+		wantPull       []string
+		wantShow       []string
+	}{
+		{
+			name:        "verify and keyring from repository",
+			repoVerify:  true,
+			repoKeyring: "keyring.pgp",
+			version:     "1.0.0",
+			wantPull:    []string{"--verify", "--keyring", "keyring.pgp", "--version", "1.0.0"},
+		},
+		{
+			name:          "release disables verify from repository",
+			repoVerify:    true,
+			version:       "1.0.0",
+			releaseVerify: new(false),
+			wantPull:      []string{"--version", "1.0.0"},
+		},
+		{
+			name:           "release keyring overrides repository keyring",
+			repoKeyring:    "repo.pgp",
+			version:        "1.0.0",
+			releaseKeyring: "release.pgp",
+			wantPull:       []string{"--keyring", "release.pgp", "--version", "1.0.0"},
+		},
+		// A constraint version adds a `helm show chart` round-trip. It must honor
+		// the same release precedence, while the pull receives the resolved tag.
+		{
+			name:           "constraint resolution honors release flags in helm show chart",
+			repoVerify:     true,
+			repoKeyring:    "keyring.pgp",
+			version:        "~1.0.0",
+			releaseVerify:  new(false),
+			releaseKeyring: "release.pgp",
+			wantPull:       []string{"--keyring", "release.pgp", "--version", "1.0.1"},
+			wantShow:       []string{"--keyring", "release.pgp", "--version", "~1.0.0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetChartCacheForTest()
+			resetResolvedOCIConstraintsForTest()
+			t.Setenv(envvar.CacheHome, t.TempDir())
+
+			st := &HelmState{
+				Repositories: []RepositorySpec{{
+					Name: "oci-repo", URL: "registry/repo-path", OCI: true, Verify: tt.repoVerify, Keyring: tt.repoKeyring,
+				}},
+				logger: logger,
+				fs:     filesystem.DefaultFileSystem(),
+			}
+			release := &ReleaseSpec{
+				Name: "app", Chart: "oci-repo/chartname", Version: tt.version,
+				Verify: tt.releaseVerify, Keyring: tt.releaseKeyring,
+			}
+			var gotShow []string
+			helm := &exectest.Helm{
+				Helm3: true,
+				ShowChartWithFlagsFunc: func(_ string, flags ...string) (chart.Metadata, error) {
+					gotShow = flags
+					return chart.Metadata{Version: "1.0.1"}, nil
+				},
+			}
+
+			_, err := st.getOCIChart(release, "", helm, ChartPrepareOptions{SkipDeps: true})
+			require.NoError(t, err)
+			require.Equal(t, [][]string{tt.wantPull}, helm.PulledChartFlags)
+			require.Equal(t, tt.wantShow, gotShow)
+		})
+	}
+}
+
 func TestIsOCIChart(t *testing.T) {
 	cases := []struct {
 		st       *HelmState
@@ -5571,13 +7300,11 @@ func TestIsOCIChart(t *testing.T) {
 		{&HelmState{}, "myrepo/mychart:1.0.0", false},
 		{
 			&HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Repositories: []RepositorySpec{
-						{
-							Name: "ocirepo",
-							URL:  "ocirepo.com",
-							OCI:  true,
-						},
+				Repositories: []RepositorySpec{
+					{
+						Name: "ocirepo",
+						URL:  "ocirepo.com",
+						OCI:  true,
 					},
 				},
 			},
@@ -5586,12 +7313,10 @@ func TestIsOCIChart(t *testing.T) {
 		},
 		{
 			&HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Repositories: []RepositorySpec{
-						{
-							Name: "nonocirepo",
-							URL:  "nonocirepo.com",
-						},
+				Repositories: []RepositorySpec{
+					{
+						Name: "nonocirepo",
+						URL:  "nonocirepo.com",
 					},
 				},
 			},
@@ -5620,14 +7345,14 @@ func TestAppendVerifyFlags(t *testing.T) {
 	}{
 		{
 			name:         "Release with true verify flag",
-			release:      &ReleaseSpec{Verify: boolValue(true)},
+			release:      &ReleaseSpec{Verify: new(true)},
 			repo:         nil,
 			helmDefaults: HelmSpec{},
 			expected:     []string{"--verify"},
 		},
 		{
 			name:         "Release with false verify flag",
-			release:      &ReleaseSpec{Verify: boolValue(false)},
+			release:      &ReleaseSpec{Verify: new(false)},
 			repo:         nil,
 			helmDefaults: HelmSpec{},
 			expected:     []string(nil),
@@ -5674,6 +7399,89 @@ func TestAppendVerifyFlags(t *testing.T) {
 	}
 }
 
+// TestChartFetchFlags verifies that chartFetchFlags (used to prefetch shared
+// remote charts, see issue #2741) matches the chart-acquisition flags
+// flagsForUpgrade applies for a normal (non-prefetched) remote chart: version,
+// verify, keyring, and TLS/plain-http flags.
+func TestChartFetchFlags(t *testing.T) {
+	tests := []struct {
+		name         string
+		repo         []RepositorySpec
+		helmDefaults HelmSpec
+		release      *ReleaseSpec
+		expected     []string
+	}{
+		{
+			name:     "exact version",
+			release:  &ReleaseSpec{Chart: "myrepo/mychart", Version: "1.2.3"},
+			expected: []string{"--version", "1.2.3"},
+		},
+		{
+			name:     "version range",
+			release:  &ReleaseSpec{Chart: "myrepo/mychart", Version: ">=1.0.0 <2.0.0"},
+			expected: []string{"--version", ">=1.0.0 <2.0.0"},
+		},
+		{
+			name:     "no version means latest",
+			release:  &ReleaseSpec{Chart: "myrepo/mychart"},
+			expected: nil,
+		},
+		{
+			name:     "devel release",
+			release:  &ReleaseSpec{Chart: "myrepo/mychart", Devel: new(true)},
+			expected: []string{"--devel"},
+		},
+		{
+			name:     "release-level verify and keyring",
+			release:  &ReleaseSpec{Chart: "myrepo/mychart", Verify: new(true), Keyring: "/keys/release.gpg"},
+			expected: []string{"--verify", "--keyring", "/keys/release.gpg"},
+		},
+		{
+			name: "repo-level verify and keyring",
+			repo: []RepositorySpec{{Name: "myrepo", Verify: true, Keyring: "/keys/repo.gpg"}},
+			release: &ReleaseSpec{
+				Chart: "myrepo/mychart",
+			},
+			expected: []string{"--verify", "--keyring", "/keys/repo.gpg"},
+		},
+		{
+			name:         "helmDefaults-level verify and keyring",
+			helmDefaults: HelmSpec{Verify: true, Keyring: "/keys/default.gpg"},
+			release:      &ReleaseSpec{Chart: "myrepo/mychart"},
+			expected:     []string{"--verify", "--keyring", "/keys/default.gpg"},
+		},
+		{
+			name:     "release-level plain http",
+			release:  &ReleaseSpec{Chart: "myrepo/mychart", PlainHttp: true},
+			expected: []string{"--plain-http"},
+		},
+		{
+			name:     "release-level insecure skip tls verify",
+			release:  &ReleaseSpec{Chart: "myrepo/mychart", InsecureSkipTLSVerify: true},
+			expected: []string{"--insecure-skip-tls-verify"},
+		},
+		{
+			name: "OCI chart skips verify and keyring but keeps download flags",
+			repo: []RepositorySpec{{Name: "myrepo", OCI: true, Verify: true, Keyring: "/keys/repo.gpg"}},
+			release: &ReleaseSpec{
+				Chart:     "myrepo/mychart",
+				PlainHttp: true,
+			},
+			expected: []string{"--plain-http"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &HelmState{}
+			st.ReleaseSetSpec.Repositories = tt.repo
+			st.ReleaseSetSpec.HelmDefaults = tt.helmDefaults
+			flags := st.chartFetchFlags(tt.release)
+			assert.Equal(t, tt.expected, flags)
+		})
+	}
+}
+
 // TestHelmState_setStringFlags tests the setStringFlags method
 func TestHelmState_setStringFlags(t *testing.T) {
 	tests := []struct {
@@ -5698,10 +7506,43 @@ func TestHelmState_setStringFlags(t *testing.T) {
 			setStringValues: []SetValue{
 				{
 					Name:   "key",
-					Values: []string{"value1", "value2"},
+					Values: []any{"value1", "value2"},
 				},
 			},
 			want:    []string{"--set-string", "key={value1,value2}"},
+			wantErr: false,
+		},
+		{
+			name: "backslash in value",
+			setStringValues: []SetValue{
+				{
+					Name:  "key",
+					Value: `C:\temp\new`,
+				},
+			},
+			want:    []string{"--set-string", `key=C:\\temp\\new`},
+			wantErr: false,
+		},
+		{
+			name: "backslash in value list item",
+			setStringValues: []SetValue{
+				{
+					Name:   "key",
+					Values: []any{`z\`, "second"},
+				},
+			},
+			want:    []string{"--set-string", `key={z\\,second}`},
+			wantErr: false,
+		},
+		{
+			name: "backslash with braces and comma in value",
+			setStringValues: []SetValue{
+				{
+					Name:  "key",
+					Value: `C:\temp\{a,b}`,
+				},
+			},
+			want:    []string{"--set-string", `key=C:\\temp\\\{a\,b\}`},
 			wantErr: false,
 		},
 		{
@@ -5722,7 +7563,7 @@ func TestHelmState_setStringFlags(t *testing.T) {
 			st := &HelmState{
 				valsRuntime: valsRuntime,
 			}
-			got, err := st.setStringFlags(tt.setStringValues)
+			got, err := st.setStringFlags(tt.setStringValues, false)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("setStringFlags() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -5746,7 +7587,7 @@ func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reuse-values-from-release",
-				ReuseValues: boolValue(true),
+				ReuseValues: new(true),
 			},
 		},
 		{
@@ -5757,7 +7598,7 @@ func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reuse-values-from-cli",
-				ReuseValues: boolValue(false),
+				ReuseValues: new(false),
 			},
 		},
 		{
@@ -5770,7 +7611,7 @@ func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 			},
 			release: &ReleaseSpec{
 				Name:        "reuse-values-all",
-				ReuseValues: boolValue(true),
+				ReuseValues: new(true),
 			},
 		},
 		{
@@ -5781,7 +7622,7 @@ func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 			},
 			release: &ReleaseSpec{
 				Name:        "reset-values-from-helm-defaults",
-				ReuseValues: boolValue(false),
+				ReuseValues: new(false),
 			},
 		},
 		{
@@ -5790,7 +7631,7 @@ func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reset-values-from-release",
-				ReuseValues: boolValue(false),
+				ReuseValues: new(false),
 			},
 		},
 		{
@@ -5801,7 +7642,7 @@ func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reset-values-cli-overrides-release",
-				ReuseValues: boolValue(true),
+				ReuseValues: new(true),
 			},
 		},
 	}
@@ -5811,15 +7652,13 @@ func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 			*tt.release,
 		}
 		state := &HelmState{
-			ReleaseSetSpec: ReleaseSetSpec{
-				Releases:     releases,
-				HelmDefaults: *tt.helmDefaults,
-			},
-			logger:      logger,
-			valsRuntime: valsRuntime,
+			Releases:     releases,
+			HelmDefaults: *tt.helmDefaults,
+			logger:       logger,
+			valsRuntime:  valsRuntime,
 		}
 		helm := &exectest.Helm{
-			Lists: map[exectest.ListKey]string{},
+			Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 		}
 		results, es := state.prepareDiffReleases(helm, []string{}, 1, false, false, false, []string{}, false, false, false, tt.diffOptions)
 
@@ -5845,7 +7684,7 @@ func TestPrepareSyncReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reuse-values-from-release",
-				ReuseValues: boolValue(true),
+				ReuseValues: new(true),
 			},
 		},
 		{
@@ -5856,7 +7695,7 @@ func TestPrepareSyncReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reuse-values-from-cli",
-				ReuseValues: boolValue(false),
+				ReuseValues: new(false),
 			},
 		},
 		{
@@ -5869,7 +7708,7 @@ func TestPrepareSyncReleases_ValueControlReleaseOverride(t *testing.T) {
 			},
 			release: &ReleaseSpec{
 				Name:        "reuse-values-all",
-				ReuseValues: boolValue(true),
+				ReuseValues: new(true),
 			},
 		},
 		{
@@ -5880,7 +7719,7 @@ func TestPrepareSyncReleases_ValueControlReleaseOverride(t *testing.T) {
 			},
 			release: &ReleaseSpec{
 				Name:        "reset-values-from-helm-defaults",
-				ReuseValues: boolValue(false),
+				ReuseValues: new(false),
 			},
 		},
 		{
@@ -5889,7 +7728,7 @@ func TestPrepareSyncReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reset-values-from-release",
-				ReuseValues: boolValue(false),
+				ReuseValues: new(false),
 			},
 		},
 		{
@@ -5900,7 +7739,7 @@ func TestPrepareSyncReleases_ValueControlReleaseOverride(t *testing.T) {
 			helmDefaults: &HelmSpec{},
 			release: &ReleaseSpec{
 				Name:        "reset-values-cli-overrides-release",
-				ReuseValues: boolValue(true),
+				ReuseValues: new(true),
 			},
 		},
 	}
@@ -5910,15 +7749,13 @@ func TestPrepareSyncReleases_ValueControlReleaseOverride(t *testing.T) {
 			*tt.release,
 		}
 		state := &HelmState{
-			ReleaseSetSpec: ReleaseSetSpec{
-				Releases:     releases,
-				HelmDefaults: *tt.helmDefaults,
-			},
-			logger:      logger,
-			valsRuntime: valsRuntime,
+			Releases:     releases,
+			HelmDefaults: *tt.helmDefaults,
+			logger:       logger,
+			valsRuntime:  valsRuntime,
 		}
 		helm := &exectest.Helm{
-			Lists: map[exectest.ListKey]string{},
+			Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{},
 		}
 		results, es := state.prepareSyncReleases(helm, []string{}, 1, tt.syncOptions)
 
@@ -5994,6 +7831,7 @@ func TestHelmState_getKubeContext(t *testing.T) {
 		defaults     HelmSpec
 		environments map[string]EnvironmentSpec
 		envName      string
+		override     string
 		release      *ReleaseSpec
 		want         string
 	}{
@@ -6053,6 +7891,22 @@ func TestHelmState_getKubeContext(t *testing.T) {
 			},
 			want: "release-context",
 		},
+		{
+			name: "--kube-context overrides release and environment",
+			defaults: HelmSpec{
+				KubeContext: "cli-context",
+			},
+			environments: map[string]EnvironmentSpec{
+				"production": {KubeContext: "env-context"},
+			},
+			envName:  "production",
+			override: "cli-context",
+			release: &ReleaseSpec{
+				Name:        "test",
+				KubeContext: "release-context",
+			},
+			want: "cli-context",
+		},
 	}
 
 	for _, tt := range tests {
@@ -6067,13 +7921,12 @@ func TestHelmState_getKubeContext(t *testing.T) {
 			}
 
 			state := &HelmState{
-				basePath: "./",
-				ReleaseSetSpec: ReleaseSetSpec{
-					HelmDefaults: tt.defaults,
-					Environments: environments,
-					Env: environment.Environment{
-						Name: envName,
-					},
+				basePath:            "./",
+				OverrideKubeContext: tt.override,
+				HelmDefaults:        tt.defaults,
+				Environments:        environments,
+				Env: environment.Environment{
+					Name: envName,
 				},
 			}
 
@@ -6091,12 +7944,10 @@ func TestHelmState_getKubeContext(t *testing.T) {
 // through unchanged so we never disturb existing behavior.
 func TestResolveOCIAdhocDepChart(t *testing.T) {
 	state := &HelmState{
-		ReleaseSetSpec: ReleaseSetSpec{
-			Repositories: []RepositorySpec{
-				{Name: "ociregistry", URL: "registry.example.com:5000/charts", OCI: true},
-				{Name: "ociregistry-trailing", URL: "registry.example.com:5000/charts/", OCI: true},
-				{Name: "stable", URL: "https://charts.helm.sh/stable"},
-			},
+		Repositories: []RepositorySpec{
+			{Name: "ociregistry", URL: "registry.example.com:5000/charts", OCI: true},
+			{Name: "ociregistry-trailing", URL: "registry.example.com:5000/charts/", OCI: true},
+			{Name: "stable", URL: "https://charts.helm.sh/stable"},
 		},
 	}
 
@@ -6154,4 +8005,351 @@ func TestResolveOCIAdhocDepChart(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHelmState_dirLabel(t *testing.T) {
+	tests := []struct {
+		name     string
+		rootDir  string
+		basePath string
+		want     string
+	}{
+		{name: "both empty", rootDir: "", basePath: "", want: ""},
+		{name: "rootDir empty", rootDir: "", basePath: "/abs/apps/x", want: ""},
+		{name: "basePath empty", rootDir: "/abs", basePath: "", want: ""},
+		{name: "equal yields .", rootDir: "/abs/root", basePath: "/abs/root", want: "."},
+		{name: "nested under root", rootDir: "/abs/root", basePath: "/abs/root/apps/x", want: "apps/x"},
+		{name: "deeply nested", rootDir: "/abs/root", basePath: "/abs/root/apps/x/sub", want: "apps/x/sub"},
+		{name: "escapes root via ..", rootDir: "/abs/root", basePath: "/abs/other", want: ""},
+		{name: "dir name starting with .. stays inside root", rootDir: "/abs/root", basePath: "/abs/root/..apps", want: "..apps"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &HelmState{rootDir: tt.rootDir, basePath: tt.basePath}
+			assert.Equal(t, tt.want, st.dirLabel())
+		})
+	}
+}
+
+func TestHelmState_reservedLabelWarnings(t *testing.T) {
+	tests := []struct {
+		name         string
+		state        *HelmState
+		wantWarnings int
+	}{
+		{
+			name:  "no labels",
+			state: &HelmState{},
+		},
+		{
+			name: "commonLabels uses dir",
+			state: &HelmState{
+				CommonLabels: map[string]string{DirLabel: "backend"},
+			},
+			wantWarnings: 1,
+		},
+		{
+			name: "release labels use dir",
+			state: &HelmState{
+				Releases: []ReleaseSpec{
+					{Name: "foo", Labels: map[string]string{DirLabel: "backend"}},
+					{Name: "bar", Labels: map[string]string{DirLabel: "frontend"}},
+				},
+			},
+			wantWarnings: 2,
+		},
+		{
+			name: "template labels use dir",
+			state: &HelmState{
+				Templates: map[string]TemplateSpec{
+					"default": {ReleaseSpec: ReleaseSpec{Labels: map[string]string{DirLabel: "backend"}}},
+				},
+			},
+			wantWarnings: 1,
+		},
+		{
+			name: "unrelated labels are fine",
+			state: &HelmState{
+				CommonLabels: map[string]string{"tier": "backend"},
+				Releases: []ReleaseSpec{
+					{Name: "foo", Labels: map[string]string{"team": "data"}},
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			warnings := tt.state.reservedLabelWarnings()
+			assert.Len(t, warnings, tt.wantWarnings)
+			for _, w := range warnings {
+				assert.Contains(t, w, "will be rejected in a future release")
+			}
+		})
+	}
+}
+
+func TestMarkExcludedReleases_UserDirLabelIsShadowed(t *testing.T) {
+	tests := []struct {
+		name         string
+		dirLabel     string
+		selector     string
+		wantSelected bool
+	}{
+		{name: "no auto label: user value does not match dir=", dirLabel: "", selector: "dir=apps", wantSelected: false},
+		{name: "no auto label: user value does not match dir!=", dirLabel: "", selector: "dir!=apps", wantSelected: true},
+		{name: "auto label wins over user value for dir=", dirLabel: "infra", selector: "dir=apps", wantSelected: false},
+		{name: "auto label is matched", dirLabel: "infra", selector: "dir=infra", wantSelected: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			releases := []ReleaseSpec{{Name: "foo", Labels: map[string]string{DirLabel: "apps/foo"}}}
+
+			got, err := markExcludedReleases(releases, []string{tt.selector}, nil, tt.dirLabel, false, false)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantSelected, !got[0].Filtered)
+			assert.Equal(t, "apps/foo", got[0].Labels[DirLabel], "user-facing labels stay untouched")
+		})
+	}
+}
+
+func TestHelmState_DiffReleases_FailedReleaseForcesUpgrade(t *testing.T) {
+	// A release that exists in a non-deployed state (e.g. failed) must be
+	// reported as changed even when helm-diff detects no differences when
+	// the caller acts on the result (helmfile apply, or diff
+	// --detailed-exitcode), so that apply reruns the upgrade instead of
+	// silently skipping a release that never succeeded. A plain
+	// `helmfile diff` must keep reporting no changes in that case. A
+	// deployed release with no diff changes must keep producing no errors
+	// and no upgrades.
+	tests := []struct {
+		name             string
+		listStatus       string
+		detailedExitCode bool
+		wantChange       bool
+	}{
+		{name: "deployed release with no diff changes is skipped", listStatus: "deployed", detailedExitCode: true},
+		{name: "failed release with no diff changes is upgraded", listStatus: "failed", detailedExitCode: true, wantChange: true},
+		{name: "pending release with no diff changes is upgraded", listStatus: "pending-upgrade", detailedExitCode: true, wantChange: true},
+		{name: "failed release is not reported as changed by a plain diff", listStatus: "failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				Releases: []ReleaseSpec{
+					{Name: "foo", Chart: "stable/foo"},
+				},
+				logger:         logger,
+				valsRuntime:    valsRuntime,
+				RenderedValues: map[string]any{},
+			}
+			var helm *exectest.Helm
+			if tt.detailedExitCode {
+				helm = &exectest.Helm{
+					Lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{
+						{Filter: "^foo$", Flags: "--uninstalling --deployed --failed --pending -o yaml"}: {Chart: "foo-1.0.0", Status: tt.listStatus},
+					},
+				}
+			} else {
+				// A plain diff must not probe the deployed state at all.
+				helm = &exectest.Helm{
+					Lists:                map[exectest.ListKey]helmexec.HelmReleaseOutput{},
+					FailOnUnexpectedList: true,
+				}
+			}
+
+			rs, errs := state.DiffReleases(helm, []string{}, 1, tt.detailedExitCode, false, false, []string{}, false, false, false, false, false)
+
+			if !tt.wantChange {
+				if len(errs) > 0 {
+					t.Fatalf("expected no errors, got %v", errs)
+				}
+				if len(rs) > 0 {
+					t.Fatalf("expected no upgraded releases, got %v", rs)
+				}
+				return
+			}
+
+			if len(errs) != 1 {
+				t.Fatalf("expected exactly one changed-release error, got %v", errs)
+			}
+			relErr, ok := errs[0].(*ReleaseError)
+			if !ok || relErr.Code != 2 {
+				t.Fatalf("expected a ReleaseError with helm-diff exit code 2, got %v", errs[0])
+			}
+			if len(rs) != 1 || rs[0].Name != "foo" {
+				t.Fatalf("expected release foo to be marked for upgrade, got %v", rs)
+			}
+		})
+	}
+}
+
+func TestWriteReleasesValuesAppliesSet(t *testing.T) {
+	dir := t.TempDir()
+	setFile := filepath.Join(dir, "payload.txt")
+	require.NoError(t, os.WriteFile(setFile, []byte("001\n"), 0600))
+	st := &HelmState{
+		RenderedValues: map[string]any{},
+		FilePath:       filepath.Join(dir, "helmfile.yaml"),
+		logger:         logger,
+		fs:             filesystem.DefaultFileSystem(),
+		valsRuntime:    valsRuntime,
+	}
+	st.Releases = []ReleaseSpec{{
+		Name: "example",
+		SetValues: []SetValue{
+			{Name: "replicas", Value: "2"},
+			{Name: "image.tag", Value: "release-set"},
+			{Name: "labels", Values: []any{"one", "two,three"}},
+			// Escaped on the way out to the flag and unescaped by Helm's parser on the way back.
+			{Name: "regex", Value: `a\.b,c{d}`},
+			{Name: "payload", File: setFile},
+		},
+		SetStringValues: []SetValue{
+			{Name: "precision", Value: "true"},
+			{Name: "payload", Value: "ignored-string"},
+		},
+		Values: []any{map[string]any{
+			"replicas": 1,
+			"image":    map[string]any{"tag": "release", "repository": "example"},
+		}},
+	}}
+
+	additional := filepath.Join(dir, "additional.yaml")
+	require.NoError(t, os.WriteFile(additional, []byte("replicas: 3\n"), 0600))
+	for _, tt := range []struct {
+		name     string
+		set      []string
+		replicas int
+		tag      string
+	}{
+		{name: "release set", replicas: 2, tag: "release-set"},
+		{
+			// Helm applies --set-string and --set-file after every --set, so the CLI cannot
+			// override them: payload stays the set.file content and precision stays "true".
+			name:     "CLI set overrides release set",
+			set:      []string{"replicas=4", "image.tag=override", "payload=ignored", "precision=false"},
+			replicas: 4,
+			tag:      "override",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "output.yaml")
+			require.Empty(t, st.WriteReleasesValues(nil, []string{additional}, &WriteValuesOpts{
+				Set:                tt.set,
+				OutputFileTemplate: output,
+			}))
+
+			data, err := os.ReadFile(output)
+			require.NoError(t, err)
+			var got struct {
+				Replicas  int
+				Labels    []string
+				Regex     string
+				Payload   string
+				Precision any
+				Image     struct {
+					Tag        string
+					Repository string
+				}
+			}
+			require.NoError(t, yaml.Unmarshal(data, &got))
+			assert.Equal(t, tt.replicas, got.Replicas)
+			assert.Equal(t, tt.tag, got.Image.Tag)
+			assert.Equal(t, "example", got.Image.Repository)
+			assert.Equal(t, []string{"one", "two,three"}, got.Labels)
+			assert.Equal(t, `a\.b,c{d}`, got.Regex)
+			assert.Equal(t, "001\n", got.Payload)
+			assert.Equal(t, "true", got.Precision)
+		})
+	}
+
+	t.Run("CLI set without release set entries", func(t *testing.T) {
+		dir := t.TempDir()
+		cliOnly := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(dir, "helmfile.yaml"),
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name: "cli-only",
+				Values: []any{map[string]any{
+					"replicas": 1,
+					"image":    map[string]any{"repository": "example"},
+				}},
+			}},
+		}
+
+		var got struct {
+			Replicas int
+			Image    struct {
+				Repository string
+			}
+		}
+		writeValuesOutput(t, cliOnly, WriteValuesOpts{Set: []string{"replicas=5"}}, &got)
+		assert.Equal(t, 5, got.Replicas)
+		assert.Equal(t, "example", got.Image.Repository)
+	})
+
+	t.Run("relative set file", func(t *testing.T) {
+		// `helmfile -f sub/dir/helmfile.yaml` stores sub/dir as basePath; set.file paths are relative to it.
+		basePath := filepath.Join(t.TempDir(), "sub", "dir")
+		require.NoError(t, os.MkdirAll(basePath, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(basePath, "payload.txt"), []byte("relative\n"), 0600))
+		relative := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(basePath, "helmfile.yaml"),
+			basePath:       basePath,
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name:      "relative",
+				SetValues: []SetValue{{Name: "payload", File: "payload.txt"}},
+			}},
+		}
+
+		var got struct {
+			Payload string
+		}
+		writeValuesOutput(t, relative, WriteValuesOpts{}, &got)
+		assert.Equal(t, "relative\n", got.Payload)
+	})
+
+	t.Run("missing set file", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := &HelmState{
+			RenderedValues: map[string]any{},
+			FilePath:       filepath.Join(dir, "helmfile.yaml"),
+			basePath:       dir,
+			logger:         logger,
+			fs:             filesystem.DefaultFileSystem(),
+			valsRuntime:    valsRuntime,
+			Releases: []ReleaseSpec{{
+				Name:      "missing-file",
+				SetValues: []SetValue{{Name: "payload", File: "payload.txt"}},
+			}},
+		}
+		output := filepath.Join(dir, "output.yaml")
+
+		errs := missing.WriteReleasesValues(nil, nil, &WriteValuesOpts{OutputFileTemplate: output})
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "applying set values for release missing-file")
+		assert.ErrorContains(t, errs[0], "payload.txt")
+		_, err := os.Stat(output)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+}
+
+// writeValuesOutput runs WriteReleasesValues without additional values files, writing
+// to a fresh output file, and decodes the YAML it wrote into got.
+func writeValuesOutput(t *testing.T, st *HelmState, opts WriteValuesOpts, got any) {
+	t.Helper()
+	opts.OutputFileTemplate = filepath.Join(t.TempDir(), "output.yaml")
+	require.Empty(t, st.WriteReleasesValues(nil, nil, &opts))
+
+	data, err := os.ReadFile(opts.OutputFileTemplate)
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(data, got))
 }

@@ -13,3 +13,7 @@ data:
     thing: a thing
   - anotherThing: cmdline
     thing: second thing
+  nested:
+  - - first
+    - cmdline
+  - - third

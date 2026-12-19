@@ -118,12 +118,15 @@ Release Templating supports the following parts of release definition:
 
 - basic fields: `name`, `namespace`, `chart`, `version`
 
-- boolean fields: `installed`, `wait`, `waitForJobs`, `verify` by the means of additional text
-  fields designed for templating only: `installedTemplate`, `waitTemplate`, `verifyTemplate`
+- boolean fields: `installed`, `wait`, `waitForJobs`, `verify`, `condition` by the means of additional text
+  fields designed for templating only: `installedTemplate`, `waitTemplate`, `verifyTemplate`, `conditionTemplate`.
+  `conditionTemplate` must render to a boolean. When set with `condition`, the rendered value replaces `condition`.
+  `condition` accepts direct `true`/`false` values or a values lookup path ending in `.enabled`, for example `condition: vault.enabled`.
 
         # ...
           installedTemplate: '{{`{{ eq .Release.Namespace "kube-system" }}`}}'
           waitTemplate: '{{`{{ eq .Release.Labels.tag "safe" | not }}`}}'
+          conditionTemplate: '{{`{{ eq .Release.Namespace "kube-system"  }}`}}'
         # ...
 
 - `set` block values:
@@ -269,6 +272,24 @@ releases:
 Great!
 
 Now, repeat the above steps for each your `helmfile.yaml`, so that all your helmfiles becomes DRY.
+
+### Relative paths in a base
+
+A relative path written in a base resolves from the base's own directory, like any other path in a manifest. With `bases: [shared/base.yaml]` and:
+
+```yaml
+# shared/base.yaml
+environments:
+  default:
+    values:
+    - values/common.yaml   # shared/values/common.yaml
+```
+
+the values file is `shared/values/common.yaml`. This covers environment `values` and `secrets`, the top-level `values`, `helmfiles` paths, and in releases and release `templates`: a local `chart`, local `dependencies` charts, `values`, `secrets`, `set`/`setString` `file`, `jsonPatches`, `strategicMergePatches` and `transformers`.
+
+Bases written before this resolved such paths from the directory of the helmfile that includes them. A path that does not exist under the base's directory but does under the including helmfile's directory still resolves there, with a deprecation warning; write it relative to the base instead. A path that exists in both places resolves from the base, with a warning, since it resolved from the including helmfile before. A base in the same directory as the including helmfile behaves exactly as before.
+
+Not covered yet: paths given to template functions such as `readFile`, `exec` or `isFile` in a `.gotmpl` base, paths that are themselves templated and rendered later (for example `values/{{ .Release.Name }}.yaml` in a release template), and release `values` and `secrets` when the release sets `valuesPathPrefix`. These still resolve from the including helmfile's directory. The release `directory` and `keyring` fields are not rebased either: `directory` is only read as a go-getter source, and `keyring` is passed to helm as written.
 
 Please also see [the discussion in the issue 388](https://github.com/roboll/helmfile/issues/388#issuecomment-491710348) for more advanced layering examples.
 

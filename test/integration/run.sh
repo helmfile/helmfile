@@ -27,7 +27,7 @@ export HELM_DATA_HOME="${helm_dir}/data"
 export HELM_HOME="${HELM_DATA_HOME}"
 export HELM_PLUGINS="${HELM_DATA_HOME}/plugins"
 export HELM_CONFIG_HOME="${helm_dir}/config"
-HELM_DIFF_VERSION="${HELM_DIFF_VERSION:-3.15.7}"
+HELM_DIFF_VERSION="${HELM_DIFF_VERSION:-3.15.16}"
 HELM_GIT_VERSION="${HELM_GIT_VERSION:-1.4.1}"
 HELM_SECRETS_VERSION="${HELM_SECRETS_VERSION:-4.7.4}"
 export GNUPGHOME="${PWD}/${dir}/.gnupg"
@@ -106,9 +106,11 @@ ${kubectl} create namespace ${test_ns} || fail "Could not create namespace ${tes
 . ${dir}/test-cases/happypath.sh
 . ${dir}/test-cases/chartify-with-non-chart-dir.sh
 . ${dir}/test-cases/diff-args.sh
+. ${dir}/test-cases/diff-summary.sh
 . ${dir}/test-cases/helmfile-double-fetch.sh
 . ${dir}/test-cases/skip-diff-output.sh
 . ${dir}/test-cases/v1-subhelmfile-multi-bases-with-array-values.sh
+. ${dir}/test-cases/inherits-subhelmfile.sh
 . ${dir}/test-cases/kustomized-fetch.sh
 . ${dir}/test-cases/issue-2503-kustomize-fetch.sh
 . ${dir}/test-cases/regression.sh
@@ -144,8 +146,13 @@ ${kubectl} create namespace ${test_ns} || fail "Could not create namespace ${tes
 . ${dir}/test-cases/issue-2431.sh
 . ${dir}/test-cases/issue-2544.sh
 . ${dir}/test-cases/issue-2596-local-deps-multiple-files.sh
+. ${dir}/test-cases/issue-1880-transformers-with-file-deps.sh
+. ${dir}/test-cases/issue-821-adhoc-dep-go-getter.sh
 . ${dir}/test-cases/issue-2599-default-inherit.sh
+. ${dir}/test-cases/issue-1172-selector-required-env.sh
 . ${dir}/test-cases/kubedog-tracking.sh
+. ${dir}/test-cases/lookup.sh
+. ${dir}/test-cases/issue-2712-rollback-on-failure.sh
 . ${dir}/test-cases/include-needs-transitive.sh
 
 # ALL DONE -----------------------------------------------------------------------------------------------------------

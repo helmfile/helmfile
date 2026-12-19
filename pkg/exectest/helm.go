@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -33,13 +35,15 @@ type DiffKey struct {
 type Helm struct {
 	Charts               []string
 	Repo                 []string
-	RegistryLoginHost    string // Captures the host passed to RegistryLogin
+	RegistryLoginHost    string     // Captures the host passed to RegistryLogin
+	PulledCharts         []string   // Captures the OCI chart refs passed to ChartPull
+	PulledChartFlags     [][]string // Captures the flags passed to each ChartPull, aligned with PulledCharts
 	Releases             []Release
 	Deleted              []Release
 	Linted               []Release
 	Unittested           []Release
 	Templated            []Release
-	Lists                map[ListKey]string
+	Lists                map[ListKey]helmexec.HelmReleaseOutput
 	Diffs                map[DiffKey]error
 	Diffed               []Release
 	FailOnUnexpectedDiff bool
@@ -48,9 +52,14 @@ type Helm struct {
 
 	UpdateDepsCallbacks map[string]func(string) error
 
+	// ShowChartWithFlagsFunc lets tests stub `helm show chart <ref> --version <constraint>`,
+	// which state.HelmState uses to resolve OCI constraint versions before caching.
+	ShowChartWithFlagsFunc func(chartPath string, flags ...string) (chart.Metadata, error)
+
 	DiffMutex     *sync.Mutex
 	ChartsMutex   *sync.Mutex
 	ReleasesMutex *sync.Mutex
+	DeletedMutex  *sync.Mutex
 
 	Helm3 bool
 	Helm4 bool
@@ -178,14 +187,16 @@ func (helm *Helm) DeleteRelease(context helmexec.HelmContext, name string, flags
 	if strings.Contains(name, "error") {
 		return errors.New("error")
 	}
-	helm.Deleted = append(helm.Deleted, Release{Name: name, Flags: flags})
+	helm.sync(helm.DeletedMutex, func() {
+		helm.Deleted = append(helm.Deleted, Release{Name: name, Flags: flags})
+	})
 	return nil
 }
-func (helm *Helm) List(context helmexec.HelmContext, filter string, flags ...string) (string, error) {
+func (helm *Helm) List(context helmexec.HelmContext, filter string, flags ...string) (helmexec.HelmReleaseOutput, error) {
 	key := ListKey{Filter: filter, Flags: strings.Join(flags, " ")}
 
 	if helm.Lists == nil {
-		return "dummy non-empty helm-list output", nil
+		return helmexec.HelmReleaseOutput{Chart: "dummy-chart-1.0", Status: "deployed"}, nil
 	}
 
 	res, ok := helm.Lists[key]
@@ -194,7 +205,7 @@ func (helm *Helm) List(context helmexec.HelmContext, filter string, flags ...str
 		for k := range helm.Lists {
 			keys = append(keys, k.String())
 		}
-		return "", fmt.Errorf("unexpected list key: %v not found in %v", key, strings.Join(keys, ", "))
+		return helmexec.HelmReleaseOutput{}, fmt.Errorf("unexpected list key: %v not found in %v", key, strings.Join(keys, ", "))
 	}
 	return res, nil
 }
@@ -211,14 +222,26 @@ func (helm *Helm) TestRelease(context helmexec.HelmContext, name string, flags .
 func (helm *Helm) Fetch(chart string, flags ...string) error {
 	return nil
 }
+
+// Unittest fails with an ExitError when the release name contains "exiterror",
+// so that the deferred-error path of `helmfile unittest` can be exercised.
 func (helm *Helm) Unittest(name, chart string, flags ...string) error {
+	if strings.Contains(name, "exiterror") {
+		return helmexec.ExitError{Code: 1}
+	}
 	if strings.Contains(name, "error") {
 		return errors.New("error")
 	}
 	helm.Unittested = append(helm.Unittested, Release{Name: name, Flags: flags})
 	return nil
 }
+
+// Lint fails with an ExitError when the release name contains "exiterror",
+// so that the deferred-error path of `helmfile lint` can be exercised.
 func (helm *Helm) Lint(name, chart string, flags ...string) error {
+	if strings.Contains(name, "exiterror") {
+		return helmexec.ExitError{Code: 1}
+	}
 	if strings.Contains(name, "error") {
 		return errors.New("error")
 	}
@@ -233,7 +256,17 @@ func (helm *Helm) TemplateRelease(name, chart string, flags ...string) error {
 	return nil
 }
 func (helm *Helm) ChartPull(chart string, path string, flags ...string) error {
-	return nil
+	helm.sync(helm.ChartsMutex, func() {
+		helm.PulledCharts = append(helm.PulledCharts, chart)
+		helm.PulledChartFlags = append(helm.PulledChartFlags, slices.Clone(flags))
+	})
+	// Create a minimal chart structure so getOCIChart's findChartDirectory succeeds
+	chartDir := filepath.Join(path, "chart")
+	if err := os.MkdirAll(chartDir, 0755); err != nil {
+		return err
+	}
+	chartYaml := "apiVersion: v2\nname: test-chart\ndescription: A test chart\ntype: application\nversion: 0.1.0\nappVersion: \"1.0.0\"\n"
+	return os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte(chartYaml), 0644)
 }
 func (helm *Helm) ChartExport(chart string, path string) error {
 	return nil
@@ -319,6 +352,18 @@ func (helm *Helm) ShowChart(chartPath string) (chart.Metadata, error) {
 	default:
 		return chart.Metadata{}, errors.New("fake test error")
 	}
+}
+
+// ShowChartWithFlags mimics `helm show chart <ref> --version <constraint>`
+// resolution used by state.HelmState to convert a version constraint to a
+// concrete semver before caching. Test cases can inject a fake resolver via
+// helm.ShowChartWithFlagsFunc; the default falls back to ShowChart to keep
+// unrelated tests working.
+func (helm *Helm) ShowChartWithFlags(chartPath string, flags ...string) (chart.Metadata, error) {
+	if helm.ShowChartWithFlagsFunc != nil {
+		return helm.ShowChartWithFlagsFunc(chartPath, flags...)
+	}
+	return helm.ShowChart(chartPath)
 }
 
 // IsHelm4Enabled detects the installed Helm version by executing the helm binary.

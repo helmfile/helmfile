@@ -47,49 +47,47 @@ func TestSetArg(t *testing.T) {
 
 	tests := []struct {
 		// check if changes have been made to the map
-		change  bool
-		flag    string
-		arg     string
-		isSpace bool
+		change    bool
+		flag      string
+		arg       string
+		hasEquals bool
 	}{
 		{
-			flag:    "--set",
-			arg:     "app1.bootstrap=true",
-			isSpace: false,
-			change:  true,
+			flag:      "--set",
+			arg:       "app1.bootstrap=true",
+			hasEquals: true,
+			change:    true,
 		},
 		{
-			flag:    "--set",
-			arg:     "app2.bootstrap=true",
-			isSpace: false,
-			change:  true,
+			flag:      "--set",
+			arg:       "app2.bootstrap=true",
+			hasEquals: true,
+			change:    true,
 		},
 		{
-			flag:    "--timeout",
-			arg:     "3600",
-			isSpace: false,
-			change:  true,
+			flag:      "--timeout",
+			arg:       "3600",
+			hasEquals: true,
+			change:    true,
 		},
 		{
-			flag:    "--force",
-			arg:     "",
-			isSpace: false,
-			change:  true,
+			flag:   "--force",
+			arg:    "",
+			change: true,
 		},
 		{
-			flag:    "",
-			arg:     "",
-			isSpace: false,
-			change:  false,
+			flag:   "",
+			arg:    "",
+			change: false,
 		},
 	}
 
 	for _, test := range tests {
-		ap.SetArg(test.flag, test.arg, test.isSpace)
+		ap.SetArg(test.flag, test.arg, test.hasEquals)
 		if test.change {
 			require.Containsf(t, ap.flags, test.flag, "expected flag %s to be set", test.flag)
 			require.Containsf(t, ap.m, test.flag, "expected m %s to be set", test.flag)
-			kv := &keyVal{key: test.flag, val: test.arg, spaceFlag: test.isSpace}
+			kv := &keyVal{key: test.flag, val: test.arg, hasEquals: test.hasEquals}
 			require.Containsf(t, ap.m[test.flag], kv, "expected %v in m[%s]", kv, test.flag)
 		} else {
 			require.NotContainsf(t, ap.flags, test.flag, "expected flag %s to be not set", test.flag)
@@ -103,21 +101,27 @@ func TestAnalyzeArgs(t *testing.T) {
 	ap := newArgMap()
 
 	tests := []struct {
-		arg     string
-		flag    string
-		val     string
-		isSpace bool
+		arg       string
+		flag      string
+		val       string
+		hasEquals bool
 	}{
 		{
-			arg:     "--set app1.bootstrap=true",
-			flag:    "--set",
-			isSpace: true,
-			val:     "app1.bootstrap=true",
+			arg:  "--set app1.bootstrap=true",
+			flag: "--set",
+			val:  "app1.bootstrap=true",
 		},
 		{
-			arg:  "--set=app2.bootstrap=true",
-			flag: "--set",
-			val:  "app2.bootstrap=true",
+			arg:       "--set=app2.bootstrap=true",
+			flag:      "--set",
+			val:       "app2.bootstrap=true",
+			hasEquals: true,
+		},
+		{
+			arg:       "--set=",
+			flag:      "--set",
+			val:       "",
+			hasEquals: true,
 		},
 		{
 			arg:  "-f",
@@ -130,7 +134,58 @@ func TestAnalyzeArgs(t *testing.T) {
 		analyzeArgs(ap, test.arg)
 		require.Containsf(t, ap.flags, test.flag, "expected flag %s to be set", test.flag)
 		require.Containsf(t, ap.m, test.flag, "expected m %s to be set", test.flag)
-		kv := &keyVal{key: test.flag, val: test.val, spaceFlag: test.isSpace}
+		kv := &keyVal{key: test.flag, val: test.val, hasEquals: test.hasEquals}
 		require.Containsf(t, ap.m[test.flag], kv, "expected %v in m[%s]", kv, test.flag)
+	}
+}
+
+// TestCollectArgs tests the CollectArgs function
+func TestCollectArgs(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     string
+		expected []string
+	}{
+		{
+			name:     "equals-separated value keeps its inner equals signs",
+			args:     "--set=a=b=c",
+			expected: []string{"--set=a=b=c"},
+		},
+		{
+			name:     "space-separated value keeps its inner equals signs",
+			args:     "--set a=b=c",
+			expected: []string{"--set", "a=b=c"},
+		},
+		{
+			name:     "bare flag",
+			args:     "--wait",
+			expected: []string{"--wait"},
+		},
+		{
+			name:     "explicitly empty value keeps the equals sign",
+			args:     "--description=",
+			expected: []string{"--description="},
+		},
+		{
+			name:     "explicitly empty value followed by a bare flag",
+			args:     "--description= --wait",
+			expected: []string{"--description=", "--wait"},
+		},
+		{
+			name:     "explicitly empty value on a short flag",
+			args:     "-f=",
+			expected: []string{"-f="},
+		},
+		{
+			name:     "repeated flag keeps every pair in insertion order",
+			args:     "--set a=1 --set b=2",
+			expected: []string{"--set", "a=1", "--set", "b=2"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.expected, CollectArgs(test.args))
+		})
 	}
 }

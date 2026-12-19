@@ -1,0 +1,18 @@
+# The desired state: one release per action of the summary table.
+releases:
+  - name: diff-summary-unchanged
+    chart: ../../../charts/httpbin
+  - name: diff-summary-upgraded
+    chart: ../../../charts/httpbin
+    values:
+      - service:
+          externalPort: 8001
+  - name: diff-summary-new
+    chart: ../../../charts/httpbin
+  - name: diff-summary-deleted
+    chart: ../../../charts/httpbin
+    installed: false
+  - name: diff-summary-broken
+    chart: ../../../charts/httpbin
+    values:
+      - values-file-that-does-not-exist.yaml

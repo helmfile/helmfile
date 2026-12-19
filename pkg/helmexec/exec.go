@@ -2,15 +2,19 @@ package helmexec
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/Masterminds/semver/v3"
@@ -37,22 +41,31 @@ type HelmExecOptions struct {
 	DisableForceUpdate        bool // If true, do not force helm repos to update when executing "helm repo add" (Helm 3)
 	EnforcePluginVerification bool // If true, fail plugin installation if verification is not supported
 	HelmOCIPlainHTTP          bool // If true, use plain HTTP for OCI registries
+	// RepoRetry is the number of times to retry helm repo and registry login
+	// operations on failure, with exponential backoff. 0 disables retries.
+	RepoRetry int
 }
 
 type execer struct {
-	helmBinary           string
-	options              HelmExecOptions
-	version              *semver.Version
-	runner               Runner
-	logger               *zap.SugaredLogger
-	kubeconfig           string
-	kubeContext          string
-	extra                []string
-	decryptedSecretMutex sync.Mutex
+	helmBinary  string
+	options     HelmExecOptions
+	version     *semver.Version
+	runner      Runner
+	logger      *zap.SugaredLogger
+	kubeconfig  string
+	kubeContext string
+	extra       []string
+	// decryptedSecretMutex guards decryptedSecrets. It's a pointer so that
+	// WithLogger() can shallow-copy the execer and share the same lock+map
+	// across clones (the underlying secret cache must remain a single source
+	// of truth across all clones).
+	decryptedSecretMutex *sync.Mutex
 	decryptedSecrets     map[string]*decryptedSecret
 	writeTempFile        func([]byte) (string, error)
-	unittestPluginOnce   sync.Once
-	unittestPluginErr    error
+	// unittestPluginOnce is a pointer so WithLogger() clones share the
+	// detection result with the original execer.
+	unittestPluginOnce *sync.Once
+	unittestPluginErr  error
 }
 
 func NewLogger(writer io.Writer, logLevel string) *zap.SugaredLogger {
@@ -134,7 +147,14 @@ func GetPluginVersion(name, pluginsDir string) (*semver.Version, error) {
 		}
 
 		for _, entry := range entries {
-			if !entry.IsDir() {
+			isDir := entry.IsDir()
+			if !isDir && entry.Type()&os.ModeSymlink != 0 {
+				info, err := os.Stat(filepath.Join(dir, entry.Name()))
+				if err == nil {
+					isDir = info.IsDir()
+				}
+			}
+			if !isDir {
 				continue
 			}
 
@@ -161,12 +181,20 @@ func GetPluginVersion(name, pluginsDir string) (*semver.Version, error) {
 	return nil, fmt.Errorf("plugin %s not installed", name)
 }
 
-func redactedURL(chart string) string {
-	chartURL, err := url.ParseRequestURI(chart)
+// RedactedURL returns ref with any password in the URL userinfo replaced,
+// matching helmfile's log redaction (url.URL.Redacted). Non-URL strings are
+// returned unchanged. Telemetry reuses it so span attributes are sanitized at
+// least as strictly as log output.
+func RedactedURL(ref string) string {
+	refURL, err := url.ParseRequestURI(ref)
 	if err != nil {
-		return chart
+		return ref
 	}
-	return chartURL.Redacted()
+	return refURL.Redacted()
+}
+
+func redactedURL(chart string) string {
+	return RedactedURL(chart)
 }
 
 // New for running helm commands
@@ -182,15 +210,94 @@ func New(helmBinary string, options HelmExecOptions, logger *zap.SugaredLogger, 
 	}
 
 	return &execer{
-		helmBinary:       helmBinary,
-		options:          options,
-		version:          version,
-		logger:           logger,
-		kubeconfig:       kubeconfig,
-		kubeContext:      kubeContext,
-		runner:           runner,
-		decryptedSecrets: make(map[string]*decryptedSecret),
+		helmBinary:           helmBinary,
+		options:              options,
+		version:              version,
+		logger:               logger,
+		kubeconfig:           kubeconfig,
+		kubeContext:          kubeContext,
+		runner:               runner,
+		decryptedSecretMutex: &sync.Mutex{},
+		decryptedSecrets:     make(map[string]*decryptedSecret),
+		unittestPluginOnce:   &sync.Once{},
 	}, nil
+}
+
+// LoggerSwapper is the runtime contract that callers use to obtain a logger-
+// scoped helm clone for capturing helm output into a buffer. It's a side
+// interface (not part of helmexec.Interface) so mock implementations don't
+// have to provide it.
+type LoggerSwapper interface {
+	WithLogger(logger *zap.SugaredLogger) Interface
+}
+
+// WithLogger returns a shallow copy of the execer that writes its log output
+// to the given logger. The clone shares mutable state (decrypted-secret cache
+// and its lock) with the original via the pointer mutex, so concurrent use
+// of clone + original for decryption is safe.
+func (helm *execer) WithLogger(logger *zap.SugaredLogger) Interface {
+	clone := *helm
+	clone.logger = logger
+	return &clone
+}
+
+// ContextSwapper is the runtime contract for obtaining a context-scoped helm
+// clone. Canceling the context cancels any helm subprocess started through
+// the clone — the underlying ShellRunner already sends SIGINT to its
+// subprocess on ctx.Done() (runner.go), so this gives callers a clean way to
+// kill an in-flight helm without touching the global app context. Side
+// interface so mocks don't have to implement it.
+type ContextSwapper interface {
+	WithContext(ctx context.Context) Interface
+}
+
+// WithContext returns a shallow copy of the execer whose runner uses the
+// provided context. Canceling ctx triggers SIGINT to any helm subprocess
+// started through the clone. Falls back gracefully (returns clone with the
+// original runner) when the runner isn't a ShellRunner — only the kill path
+// becomes a no-op in that case.
+func (helm *execer) WithContext(ctx context.Context) Interface {
+	clone := *helm
+	switch r := helm.runner.(type) {
+	case *ShellRunner:
+		rClone := *r
+		rClone.Ctx = ctx
+		clone.runner = &rClone
+	case ShellRunner:
+		r.Ctx = ctx
+		clone.runner = r
+	}
+	return &clone
+}
+
+// Cloner is the runtime contract for obtaining a copy of the executor whose
+// per-state settings (SetExtraArgs, SetEnableLiveOutput) can be changed
+// without affecting the original. Helmfile hands one executor per helm binary
+// and kube context to every state it processes, and the states of a helmfile.d
+// directory are processed concurrently, so each Run needs its own copy. It's a
+// side interface (not part of helmexec.Interface) so mock implementations
+// don't have to provide it; callers fall back to sharing the original.
+type Cloner interface {
+	Clone() Interface
+}
+
+// Clone returns a shallow copy of the execer. The copy has its own extra args,
+// while the state that must stay global for a helm binary is shared through
+// pointers: the decrypted-secret cache and its lock, and the unittest-plugin
+// detection.
+func (helm *execer) Clone() Interface {
+	clone := *helm
+	return &clone
+}
+
+// withExtraArgs returns a shallow copy of the execer with extra replaced. The
+// helm subcommands that don't accept every extra arg run on such a copy:
+// changing helm.extra in place would leak into the commands helmfile runs
+// concurrently for other releases and states through the same executor.
+func (helm *execer) withExtraArgs(extra []string) *execer {
+	clone := *helm
+	clone.extra = extra
+	return &clone
 }
 
 func (helm *execer) SetExtraArgs(args ...string) {
@@ -209,62 +316,138 @@ func (helm *execer) SetDisableForceUpdate(forceUpdate bool) {
 	helm.options.DisableForceUpdate = forceUpdate
 }
 
-func (helm *execer) AddRepo(name, repository, cafile, certfile, keyfile, username, password string, managed string, passCredentials, skipTLSVerify bool) error {
-	var args []string
+// repoRetryBaseBackoff is the base unit for exponential backoff between repo
+// operation retries (doubles each attempt, capped at 30x). Exposed as a
+// package-level variable so tests can shrink it to avoid real sleeps.
+var repoRetryBaseBackoff = time.Second
+
+// retryRepoOp runs op, retrying up to helm.options.RepoRetry times on failure
+// with exponential backoff (1x, 2x, 4x, ..., capped at 30x the base unit). It
+// returns the output from the (last) attempt. A zero/negative RepoRetry
+// disables retrying — op runs exactly once.
+func (helm *execer) retryRepoOp(name string, op func() ([]byte, error)) ([]byte, error) {
+	maxRetries := helm.options.RepoRetry
 	var out []byte
 	var err error
+	for attempt := 0; ; attempt++ {
+		out, err = op()
+		if err == nil || maxRetries <= 0 || attempt >= maxRetries {
+			return out, err
+		}
+		// Cap the shift exponent at 5 (2^5 = 32x already exceeds the 30x cap)
+		// so very large --repo-retries values can't overflow time.Duration.
+		shift := min(attempt, 5)
+		backoff := min(repoRetryBaseBackoff*time.Duration(1<<shift), 30*repoRetryBaseBackoff)
+		helm.logger.Warnf("repo operation %q failed (%s); retry %d/%d in %v",
+			name, conciseError(err), attempt+1, maxRetries, backoff)
+		// sleepCtx returns false if interrupted by context cancellation; in that
+		// case stop retrying so a canceled context (Ctrl+C) doesn't spin into a
+		// tight loop of rapid helm invocations.
+		if !helm.sleepCtx(backoff) {
+			return out, err
+		}
+	}
+}
 
+// conciseError returns a short reason for logging. For a helm ExitError it
+// reports just the exit status, avoiding the very verbose PATH/ARGS/OUTPUT
+// dump that Error() produces.
+func conciseError(err error) string {
+	if ee, ok := errors.AsType[ExitError](err); ok {
+		return fmt.Sprintf("exit status %d", ee.ExitStatus())
+	}
+	return err.Error()
+}
+
+// sleepCtx sleeps for d, returning early if the runner's context is canceled,
+// so an interrupt (Ctrl+C) aborts the retry loop promptly rather than blocking
+// until the full backoff elapses. It returns true if the full duration elapsed,
+// or false if it was interrupted by context cancellation. Falls back to
+// time.Sleep (returning true) for runners without a context (e.g. the test
+// mockRunner).
+func (helm *execer) sleepCtx(d time.Duration) bool {
+	ctx := helm.runnerContext()
+	if ctx == nil {
+		time.Sleep(d)
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// runnerContext returns the ShellRunner's context if the runner is a
+// ShellRunner (pointer or value), else nil.
+func (helm *execer) runnerContext() context.Context {
+	switch r := helm.runner.(type) {
+	case *ShellRunner:
+		return r.Ctx
+	case ShellRunner:
+		return r.Ctx
+	}
+	return nil
+}
+
+func (helm *execer) AddRepo(name, repository, cafile, certfile, keyfile, username, password string, managed string, passCredentials, skipTLSVerify bool) error {
 	if name == "" && repository != "" {
 		helm.logger.Infof("empty field name\n")
 		return fmt.Errorf("empty field name")
 	}
 
-	savedExtra := helm.extra
-	helm.extra = []string{}
-	defer func() {
-		helm.extra = savedExtra
-	}()
+	// `helm repo add` doesn't take the args meant for template/install/upgrade.
+	helm = helm.withExtraArgs(nil)
 
+	var out []byte
+	var err error
 	switch managed {
 	case "acr":
 		helm.logger.Infof("Adding repo %v (acr)", name)
-		out, err = helm.azcli(name)
+		out, err = helm.retryRepoOp(fmt.Sprintf("add %s (acr)", name), func() ([]byte, error) {
+			return helm.azcli(name)
+		})
 	case "":
-		args = append(args, "repo", "add", name, repository)
-
-		// --force-update is needed for both Helm 3.3.2+ and Helm 4
-		// to ensure repository indexes are updated when a repository already exists
-		// See https://github.com/helm/helm/pull/8777
-		if !helm.options.DisableForceUpdate && (helm.IsHelm4() || helm.IsVersionAtLeast("3.3.2")) {
-			args = append(args, "--force-update")
-		}
-
-		if certfile != "" && keyfile != "" {
-			args = append(args, "--cert-file", certfile, "--key-file", keyfile)
-		}
-		if cafile != "" {
-			args = append(args, "--ca-file", cafile)
-		}
-
-		if passCredentials {
-			args = append(args, "--pass-credentials")
-		}
-		if skipTLSVerify {
-			args = append(args, "--insecure-skip-tls-verify")
-		}
 		helm.logger.Infof("Adding repo %v %v", name, repository)
-		if username != "" && password != "" {
-			args = append(args, "--username", username, "--password-stdin")
-			buffer := bytes.Buffer{}
-			fmt.Fprintf(&buffer, "%s\n", password)
-			out, err = helm.execStdIn(args, map[string]string{}, &buffer)
-		} else {
-			out, err = helm.exec(args, map[string]string{}, nil)
-		}
+		out, err = helm.retryRepoOp(fmt.Sprintf("add %s", name), func() ([]byte, error) {
+			// args is local to each attempt, so the username/password append
+			// below can't accumulate across retries.
+			args := []string{"repo", "add", name, repository}
+
+			// --force-update is needed for both Helm 3.3.2+ and Helm 4
+			// to ensure repository indexes are updated when a repository already exists
+			// See https://github.com/helm/helm/pull/8777
+			if !helm.options.DisableForceUpdate && (helm.IsHelm4() || helm.IsVersionAtLeast("3.3.2")) {
+				args = append(args, "--force-update")
+			}
+
+			if certfile != "" && keyfile != "" {
+				args = append(args, "--cert-file", certfile, "--key-file", keyfile)
+			}
+			if cafile != "" {
+				args = append(args, "--ca-file", cafile)
+			}
+
+			if passCredentials {
+				args = append(args, "--pass-credentials")
+			}
+			if skipTLSVerify {
+				args = append(args, "--insecure-skip-tls-verify")
+			}
+			if username != "" && password != "" {
+				args = append(args, "--username", username, "--password-stdin")
+				buffer := bytes.Buffer{}
+				fmt.Fprintf(&buffer, "%s\n", password)
+				return helm.execStdIn(args, map[string]string{}, &buffer)
+			}
+			return helm.exec(args, map[string]string{})
+		})
 	default:
 		helm.logger.Errorf("ERROR: unknown type '%v' for repository %v", managed, name)
-		out = nil
-		err = nil
+		err = fmt.Errorf("unknown managed type %q for repository %v", managed, name)
 	}
 
 	helm.info(out)
@@ -273,12 +456,11 @@ func (helm *execer) AddRepo(name, repository, cafile, certfile, keyfile, usernam
 
 func (helm *execer) UpdateRepo() error {
 	helm.logger.Info("Updating repo")
-	savedExtra := helm.extra
-	helm.extra = []string{}
-	defer func() {
-		helm.extra = savedExtra
-	}()
-	out, err := helm.exec([]string{"repo", "update"}, map[string]string{}, nil)
+	// `helm repo update` doesn't take the args meant for template/install/upgrade.
+	helm = helm.withExtraArgs(nil)
+	out, err := helm.retryRepoOp("update", func() ([]byte, error) {
+		return helm.exec([]string{"repo", "update"}, map[string]string{})
+	})
 	helm.info(out)
 	return err
 }
@@ -310,11 +492,15 @@ func (helm *execer) RegistryLogin(repository, username, password, caFile, certFi
 	}
 
 	args = append(args, "--username", username, "--password-stdin")
-	buffer := bytes.Buffer{}
-	fmt.Fprintf(&buffer, "%s\n", password)
 
 	helm.logger.Info("Logging in to registry")
-	out, err := helm.execStdIn(args, map[string]string{"HELM_EXPERIMENTAL_OCI": "1"}, &buffer)
+	out, err := helm.retryRepoOp(fmt.Sprintf("registry login %s", repository), func() ([]byte, error) {
+		buffer := bytes.Buffer{}
+		fmt.Fprintf(&buffer, "%s\n", password)
+		// Copy args so execStdIn's internal append (for helm.extra) can't alias
+		// the shared slice across retries.
+		return helm.execStdIn(append([]string{}, args...), map[string]string{"HELM_EXPERIMENTAL_OCI": "1"}, &buffer)
+	})
 	helm.info(out)
 	return err
 }
@@ -346,8 +532,7 @@ func getSupportedDependencyFlags() map[string]bool {
 		// Get global flags from Helm 3 cli.EnvSettings
 		envSettings := cliv3.New()
 		envType := reflect.TypeOf(*envSettings)
-		for i := 0; i < envType.NumField(); i++ {
-			field := envType.Field(i)
+		for field := range envType.Fields() {
 			if field.IsExported() {
 				flagName := "--" + toKebabCase(field.Name)
 				supported[flagName] = true
@@ -360,8 +545,7 @@ func getSupportedDependencyFlags() map[string]bool {
 		// Get dependency-specific flags from Helm 3 action.Dependency
 		dep := actionv3.NewDependency()
 		depType := reflect.TypeOf(*dep)
-		for i := 0; i < depType.NumField(); i++ {
-			field := depType.Field(i)
+		for field := range depType.Fields() {
 			if field.IsExported() {
 				flagName := "--" + toKebabCase(field.Name)
 				supported[flagName] = true
@@ -371,8 +555,7 @@ func getSupportedDependencyFlags() map[string]bool {
 		// Get global flags from Helm 4 cli.EnvSettings
 		envSettings := cliv4.New()
 		envType := reflect.TypeOf(*envSettings)
-		for i := 0; i < envType.NumField(); i++ {
-			field := envType.Field(i)
+		for field := range envType.Fields() {
 			if field.IsExported() {
 				flagName := "--" + toKebabCase(field.Name)
 				supported[flagName] = true
@@ -385,8 +568,7 @@ func getSupportedDependencyFlags() map[string]bool {
 		// Get dependency-specific flags from Helm 4 action.Dependency
 		dep := actionv4.NewDependency()
 		depType := reflect.TypeOf(*dep)
-		for i := 0; i < depType.NumField(); i++ {
-			field := depType.Field(i)
+		for field := range depType.Fields() {
 			if field.IsExported() {
 				flagName := "--" + toKebabCase(field.Name)
 				supported[flagName] = true
@@ -420,8 +602,8 @@ func filterDependencyUnsupportedFlags(flags []string) []string {
 	for _, flag := range flags {
 		// Extract flag name without value (e.g., "--dry-run=server" -> "--dry-run")
 		flagName := flag
-		if idx := strings.Index(flag, "="); idx != -1 {
-			flagName = flag[:idx]
+		if before, _, ok := strings.Cut(flag, "="); ok {
+			flagName = before
 		}
 
 		// Check if this flag or any prefix of it is supported
@@ -444,11 +626,7 @@ func (helm *execer) BuildDeps(name, chart string, flags ...string) error {
 	helm.logger.Infof("Building dependency release=%v, chart=%v", name, chart)
 
 	// Filter out template/install/upgrade-specific flags while preserving global flags
-	savedExtra := helm.extra
-	helm.extra = filterDependencyUnsupportedFlags(helm.extra)
-	defer func() {
-		helm.extra = savedExtra
-	}()
+	helm = helm.withExtraArgs(filterDependencyUnsupportedFlags(helm.extra))
 
 	args := []string{
 		"dependency",
@@ -463,7 +641,7 @@ func (helm *execer) BuildDeps(name, chart string, flags ...string) error {
 		args = append(args, "--plain-http")
 	}
 
-	out, err := helm.exec(args, map[string]string{}, nil)
+	out, err := helm.exec(args, map[string]string{})
 	helm.info(out)
 	return err
 }
@@ -472,11 +650,7 @@ func (helm *execer) UpdateDeps(chart string) error {
 	helm.logger.Infof("Updating dependency %v", chart)
 
 	// Filter out template/install/upgrade-specific flags while preserving global flags
-	savedExtra := helm.extra
-	helm.extra = filterDependencyUnsupportedFlags(helm.extra)
-	defer func() {
-		helm.extra = savedExtra
-	}()
+	helm = helm.withExtraArgs(filterDependencyUnsupportedFlags(helm.extra))
 
 	args := []string{"dependency", "update", chart}
 
@@ -485,7 +659,7 @@ func (helm *execer) UpdateDeps(chart string) error {
 		args = append(args, "--plain-http")
 	}
 
-	out, err := helm.exec(args, map[string]string{}, nil)
+	out, err := helm.exec(args, map[string]string{})
 	helm.info(out)
 	return err
 }
@@ -497,7 +671,7 @@ func (helm *execer) SyncRelease(context HelmContext, name, chart, namespace stri
 
 	flags = append(flags, "--history-max", strconv.Itoa(context.HistoryMax))
 
-	out, err := helm.exec(append(append(preArgs, "upgrade", "--install", name, chart), flags...), env, nil)
+	out, err := helm.execWithContext(context.Ctx, append(append(preArgs, "upgrade", "--install", name, chart), flags...), env, nil)
 	helm.info(out)
 	return err
 }
@@ -506,35 +680,109 @@ func (helm *execer) ReleaseStatus(context HelmContext, name string, flags ...str
 	helm.logger.Infof("Getting status %v", name)
 	preArgs := make([]string, 0)
 	env := make(map[string]string)
-	out, err := helm.exec(append(append(preArgs, "status", name), flags...), env, nil)
+	out, err := helm.execWithContext(context.Ctx, append(append(preArgs, "status", name), flags...), env, nil)
 	helm.info(out)
 	return err
 }
 
-func (helm *execer) List(context HelmContext, filter string, flags ...string) (string, error) {
+// HelmReleaseOutput is one entry of `helm list` output, parsed from the
+// yaml output format (`helm list -o yaml`). Field names follow the snake_case
+// keys emitted by helm.
+type HelmReleaseOutput struct {
+	Name       string `yaml:"name"`
+	Namespace  string `yaml:"namespace"`
+	Revision   string `yaml:"revision"`
+	Updated    string `yaml:"updated"`
+	Status     string `yaml:"status"`
+	Chart      string `yaml:"chart"`
+	AppVersion string `yaml:"app_version"`
+}
+
+// List runs `helm list` with the given filter and flags, and parses the yaml
+// output (callers must pass `-o yaml`) into a structured release description.
+// The zero HelmReleaseOutput means the release was not found.
+func (helm *execer) List(context HelmContext, filter string, flags ...string) (HelmReleaseOutput, error) {
 	helm.logger.Infof("Listing releases matching %v", filter)
 	preArgs := make([]string, 0)
 	env := make(map[string]string)
 	args := []string{"list", "--filter", filter}
 
 	enableLiveOutput := false
-	out, err := helm.exec(append(append(preArgs, args...), flags...), env, &enableLiveOutput)
-	// In v2 we have been expecting `helm list FILTER` prints nothing.
-	// In v3 helm still prints the header like `NAME	NAMESPACE	REVISION	UPDATED	STATUS	CHART	APP VERSION`,
-	// which confuses helmfile's existing logic that treats any non-empty output from `helm list` is considered as the indication
-	// of the release to exist.
-	//
-	// This fixes it by removing the header from the v3 output, so that the output is formatted the same as that of v2.
-	lines := strings.Split(string(out), "\n")
-	var filtered []string
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) != "" {
-			filtered = append(filtered, line)
-		}
+	out, err := helm.execWithContext(context.Ctx, append(append(preArgs, args...), flags...), env, &enableLiveOutput)
+	if err != nil {
+		return HelmReleaseOutput{}, err
 	}
-	out = []byte(strings.Join(filtered, "\n"))
-	helm.info(out)
-	return string(out), err
+
+	var releases []HelmReleaseOutput
+	if err := yaml.Unmarshal(out, &releases); err != nil {
+		return HelmReleaseOutput{}, fmt.Errorf("parsing `helm list` output: %w", err)
+	}
+	if len(releases) == 0 {
+		return HelmReleaseOutput{}, nil
+	}
+	if len(releases) > 1 {
+		// Callers filter with an exact-match regex (^name$), so this should
+		// not happen; warn rather than silently act on the wrong entry.
+		helm.logger.Warnf("`helm list --filter %s` returned %d releases where one was expected; using the first", filter, len(releases))
+	}
+
+	// Log it in the historical tabular format for parity.
+	release := releases[0]
+	helm.info([]byte(fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\t%s",
+		release.Name, release.Namespace, release.Revision, release.Updated, release.Status, release.Chart, release.AppVersion)))
+	return release, nil
+}
+
+// helmHistoryEntry is one entry of `helm history -o yaml` output. Unlike
+// `helm list`, helm emits the revision as an integer here.
+type helmHistoryEntry struct {
+	Revision   int    `yaml:"revision"`
+	Updated    string `yaml:"updated"`
+	Status     string `yaml:"status"`
+	Chart      string `yaml:"chart"`
+	AppVersion string `yaml:"app_version"`
+}
+
+// LatestRevision implements ReleaseHistoryReader. It runs
+// `helm history <name> --max 1 -o yaml` and returns the latest revision.
+// A missing release is not an error: the zero HelmReleaseOutput is returned,
+// mirroring List.
+func (helm *execer) LatestRevision(context HelmContext, name string, flags ...string) (HelmReleaseOutput, error) {
+	helm.logger.Infof("Getting latest revision of %v", name)
+	env := make(map[string]string)
+	args := []string{"history", name, "--max", "1", "-o", "yaml"}
+
+	enableLiveOutput := false
+	out, err := helm.execWithContext(context.Ctx, append(args, flags...), env, &enableLiveOutput)
+	if err != nil {
+		if strings.Contains(err.Error(), "release: not found") {
+			return HelmReleaseOutput{}, nil
+		}
+		return HelmReleaseOutput{}, err
+	}
+
+	var entries []helmHistoryEntry
+	if err := yaml.Unmarshal(out, &entries); err != nil {
+		return HelmReleaseOutput{}, fmt.Errorf("parsing `helm history` output: %w", err)
+	}
+	if len(entries) == 0 {
+		return HelmReleaseOutput{}, nil
+	}
+
+	// helm prints history in ascending revision order; with --max 1 there is
+	// a single entry, but take the last one in case a helm version ignores it.
+	latest := entries[len(entries)-1]
+	release := HelmReleaseOutput{
+		Name:       name,
+		Revision:   strconv.Itoa(latest.Revision),
+		Updated:    latest.Updated,
+		Status:     latest.Status,
+		Chart:      latest.Chart,
+		AppVersion: latest.AppVersion,
+	}
+	helm.info([]byte(fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s",
+		release.Name, release.Revision, release.Updated, release.Status, release.Chart, release.AppVersion)))
+	return release, nil
 }
 
 func (helm *execer) DecryptSecret(context HelmContext, name string, flags ...string) (string, error) {
@@ -578,7 +826,7 @@ func (helm *execer) DecryptSecret(context HelmContext, name string, flags ...str
 			secretArg = "decrypt"
 		}
 		enableLiveOutput := false
-		secretBytes, err := helm.exec(append(append(preArgs, "secrets", secretArg, absPath), flags...), env, &enableLiveOutput)
+		secretBytes, err := helm.execWithContext(context.Ctx, append(append(preArgs, "secrets", secretArg, absPath), flags...), env, &enableLiveOutput)
 		if err != nil {
 			secret.err = err
 			return "", err
@@ -677,8 +925,8 @@ func (helm *execer) TemplateRelease(name string, chart string, flags ...string) 
 				i++
 				continue
 			}
-			if strings.HasPrefix(flags[i], "--output-dir=") {
-				outputDir = strings.TrimPrefix(flags[i], "--output-dir=")
+			if after, ok := strings.CutPrefix(flags[i], "--output-dir="); ok {
+				outputDir = after
 				continue
 			}
 			filteredFlags = append(filteredFlags, flags[i])
@@ -688,7 +936,7 @@ func (helm *execer) TemplateRelease(name string, chart string, flags ...string) 
 			return fmt.Errorf("output dir not found for template command")
 		}
 
-		out, err := helm.exec(append(args, filteredFlags...), map[string]string{}, nil)
+		out, err := helm.exec(append(args, filteredFlags...), map[string]string{})
 		if err != nil {
 			return err
 		}
@@ -720,7 +968,7 @@ func (helm *execer) TemplateRelease(name string, chart string, flags ...string) 
 		return nil
 	}
 
-	out, err := helm.exec(append(args, flags...), map[string]string{}, nil)
+	out, err := helm.exec(append(args, flags...), map[string]string{})
 
 	if outputToFile {
 		// With --output-dir is passed to helm-template,
@@ -731,7 +979,11 @@ func (helm *execer) TemplateRelease(name string, chart string, flags ...string) 
 		// but manifets.
 		//
 		// See https://github.com/roboll/helmfile/pull/1691#issuecomment-805636021 for more information.
-		helm.info(out)
+		//
+		// Helm emits one `wrote <path>` line per resource document in each file, so a
+		// multi-doc template produces N identical lines for the same path. Dedupe them
+		// to keep the output readable.
+		helm.info(dedupeWroteLines(out))
 	} else {
 		// Always write to stdout for use with e.g. `helmfile template | kubectl apply -f -`
 		helm.write(nil, out)
@@ -761,7 +1013,7 @@ func (helm *execer) DiffRelease(context HelmContext, name, chart, namespace stri
 		flags = helm.filterColorFlagsForHelm4(flags, env)
 	}
 
-	out, err := helm.exec(append(append(preArgs, "diff", "upgrade", "--allow-unreleased", name, chart), flags...), env, overrideEnableLiveOutput)
+	out, err := helm.execWithContext(context.Ctx, append(append(preArgs, "diff", "upgrade", "--allow-unreleased", name, chart), flags...), env, overrideEnableLiveOutput)
 	// Do our best to write STDOUT only when diff existed
 	// Unfortunately, this works only when you run helmfile with `--detailed-exitcode`
 	detailedExitcodeEnabled := false
@@ -818,7 +1070,7 @@ func (helm *execer) filterColorFlagsForHelm4(flags []string, env map[string]stri
 
 func (helm *execer) Lint(name, chart string, flags ...string) error {
 	helm.logger.Infof("Linting release=%v, chart=%v", name, chart)
-	out, err := helm.exec(append([]string{"lint", chart}, flags...), map[string]string{}, nil)
+	out, err := helm.exec(append([]string{"lint", chart}, flags...), map[string]string{})
 	// Always write to stdout to write the linting result to eg. a file
 	helm.write(nil, out)
 	return err
@@ -843,14 +1095,14 @@ func (helm *execer) Unittest(name, chart string, flags ...string) error {
 	}
 
 	helm.logger.Infof("Unit testing release=%v, chart=%v", name, chart)
-	out, err := helm.exec(append([]string{"unittest", chart}, flags...), map[string]string{}, nil)
+	out, err := helm.exec(append([]string{"unittest", chart}, flags...), map[string]string{})
 	helm.write(nil, out)
 	return err
 }
 
 func (helm *execer) Fetch(chart string, flags ...string) error {
 	helm.logger.Infof("Fetching %v", redactedURL(chart))
-	out, err := helm.exec(append([]string{"fetch", chart}, flags...), map[string]string{}, nil)
+	out, err := helm.exec(append([]string{"fetch", chart}, flags...), map[string]string{})
 	helm.info(out)
 	return err
 }
@@ -872,7 +1124,7 @@ func (helm *execer) ChartPull(chart string, path string, flags ...string) error 
 	} else {
 		helmArgs = []string{"chart", "pull", chart}
 	}
-	out, err := helm.exec(helmArgs, map[string]string{"HELM_EXPERIMENTAL_OCI": "1"}, nil)
+	out, err := helm.exec(helmArgs, map[string]string{"HELM_EXPERIMENTAL_OCI": "1"})
 	helm.info(out)
 	return err
 }
@@ -888,7 +1140,7 @@ func (helm *execer) ChartExport(chart string, path string) error {
 	helm.logger.Infof("Exporting %v", chart)
 	helmArgs = []string{"chart", "export", chart, "--destination", path}
 	// no extra flags for before v3.7.0, details in helm chart export --help
-	out, err := helm.exec(helmArgs, map[string]string{"HELM_EXPERIMENTAL_OCI": "1"}, nil)
+	out, err := helm.exec(helmArgs, map[string]string{"HELM_EXPERIMENTAL_OCI": "1"})
 	helm.info(out)
 	return err
 }
@@ -897,7 +1149,7 @@ func (helm *execer) DeleteRelease(context HelmContext, name string, flags ...str
 	helm.logger.Infof("Deleting %v", name)
 	preArgs := make([]string, 0)
 	env := make(map[string]string)
-	out, err := helm.exec(append(append(preArgs, "delete", name), flags...), env, nil)
+	out, err := helm.execWithContext(context.Ctx, append(append(preArgs, "delete", name), flags...), env, nil)
 	helm.info(out)
 	return err
 }
@@ -907,7 +1159,7 @@ func (helm *execer) TestRelease(context HelmContext, name string, flags ...strin
 	preArgs := make([]string, 0)
 	env := make(map[string]string)
 	args := []string{"test", name}
-	out, err := helm.exec(append(append(preArgs, args...), flags...), env, nil)
+	out, err := helm.execWithContext(context.Ctx, append(append(preArgs, args...), flags...), env, nil)
 	helm.info(out)
 	return err
 }
@@ -921,7 +1173,7 @@ func (helm *execer) AddPlugin(name, path, version string) error {
 	}
 
 	// Try with verification first
-	out, err := helm.exec([]string{"plugin", "install", path, "--version", version}, map[string]string{}, nil)
+	out, err := helm.exec([]string{"plugin", "install", path, "--version", version}, map[string]string{})
 
 	// If verification fails, retry without verification (unless enforced)
 	if err != nil && strings.Contains(err.Error(), "does not support verification") {
@@ -930,7 +1182,7 @@ func (helm *execer) AddPlugin(name, path, version string) error {
 			return fmt.Errorf("plugin %s does not support verification (remove --enforce-plugin-verification flag to allow unverified plugins)", name)
 		}
 		helm.logger.Debugf("Plugin %v does not support verification, retrying with --verify=false", name)
-		out, err = helm.exec([]string{"plugin", "install", path, "--version", version, "--verify=false"}, map[string]string{}, nil)
+		out, err = helm.exec([]string{"plugin", "install", path, "--version", version, "--verify=false"}, map[string]string{})
 	}
 
 	helm.info(out)
@@ -961,7 +1213,7 @@ func (helm *execer) installHelmSecretsV4(version string) error {
 			args = append(args, verifyFlag)
 		}
 
-		out, err := helm.exec(args, map[string]string{}, nil)
+		out, err := helm.exec(args, map[string]string{})
 		if err != nil {
 			return fmt.Errorf("failed to install %s: %w", plugin, err)
 		}
@@ -975,6 +1227,18 @@ func (helm *execer) installHelmSecretsV4(version string) error {
 // split plugin architecture (secrets, secrets-getter, secrets-post-renderer) with Helm 4.
 var helmSecretsV4SplitMinVersion = semver.MustParse("4.7.0")
 
+// pluginMissingRe matches helm's "plugin absent" error emitted by `helm plugin
+// uninstall` when the plugin is not installed:
+//
+//	Helm 4: "plugin: <name> not found"
+//	Helm 3: "Plugin: <name> not found"
+//
+// It is intentionally specific so that unrelated failures that happen to contain
+// "not found" (e.g. a missing helm binary -> "executable file not found", or an
+// uninstall hook failing with "sh: ...: not found") are NOT mistaken for an
+// absent plugin. It is case-insensitive and scoped to a single line.
+var pluginMissingRe = regexp.MustCompile(`(?i)plugin: .* not found`)
+
 // helmSecretsRequiresSplitInstall returns true when the given helm-secrets version
 // requires the split plugin architecture introduced in v4.7.0 for Helm 4.
 func helmSecretsRequiresSplitInstall(version string) bool {
@@ -987,7 +1251,7 @@ func helmSecretsRequiresSplitInstall(version string) bool {
 
 func (helm *execer) uninstallPlugin(name string) error {
 	helm.logger.Infof("Uninstalling helm plugin %v", name)
-	out, err := helm.exec([]string{"plugin", "uninstall", name}, map[string]string{}, nil)
+	out, err := helm.exec([]string{"plugin", "uninstall", name}, map[string]string{})
 	if err == nil {
 		helm.info(out)
 	}
@@ -1008,25 +1272,52 @@ func (helm *execer) UpdatePlugin(name, repo, version string) error {
 		return helm.installHelmSecretsV4(version)
 	}
 
-	// Try standard helm plugin update
-	out, err := helm.exec([]string{"plugin", "update", name}, map[string]string{}, nil)
-	helm.info(out)
-	if err != nil {
-		// If standard update failed, fall back to uninstall + reinstall with specific version
-		updateErr := err
-		helm.logger.Infof("helm plugin update %v failed (%v), falling back to reinstall with version %v", name, updateErr, version)
-		if uninstallErr := helm.uninstallPlugin(name); uninstallErr != nil {
-			return fmt.Errorf("helm plugin update failed (%w) and uninstall for reinstall also failed: %w", updateErr, uninstallErr)
+	// `helm plugin update` re-installs the plugin from its cached source WITHOUT the
+	// `--version` flag, so it does not reliably install the specific version we need.
+	// On many setups it reports success (exit code 0) while `helm plugin list` still
+	// shows the old version, because the cached source is re-downloaded unchanged.
+	// See https://github.com/helmfile/helmfile/issues/2726 and
+	// https://github.com/helmfile/helmfile/issues/2548.
+	//
+	// The reliable way to update to a pinned version is to uninstall the existing
+	// plugin and reinstall it at the requested version. Only the expected
+	// "plugin already absent" case is tolerated: helm reports it as
+	// "plugin: <name> not found" (Helm 4) / "Plugin: <name> not found" (Helm 3).
+	// We match that specific message rather than a bare "not found", so that other
+	// failures (permissions, a missing helm binary whose error contains
+	// "executable file not found", a plugin uninstall hook failing with
+	// "sh: ...: not found", ...) are surfaced instead of being silently ignored.
+	if err := helm.uninstallPlugin(name); err != nil {
+		if !pluginMissingRe.MatchString(err.Error()) {
+			return fmt.Errorf("failed to uninstall helm plugin %q for reinstall: %w", name, err)
 		}
-		if reinstallErr := helm.AddPlugin(name, repo, version); reinstallErr != nil {
-			return fmt.Errorf("helm plugin update failed (%w) and reinstall also failed: %w", updateErr, reinstallErr)
-		}
-		return nil
+		helm.logger.Debugf("helm plugin %v not present during update, proceeding to install: %v", name, err)
 	}
-	return nil
+	return helm.AddPlugin(name, repo, version)
 }
 
-func (helm *execer) exec(args []string, env map[string]string, overrideEnableLiveOutput *bool) ([]byte, error) {
+func (helm *execer) exec(args []string, env map[string]string) ([]byte, error) {
+	return helm.execWithRunner(helm.runner, args, env, nil)
+}
+
+// execWithContext behaves like exec but attaches the span carried by ctx
+// (from HelmContext.Ctx) so the subprocess span nests under the per-release
+// span. Crucially, the subprocess keeps the runner's own context: replacing
+// it would override specialized cancellation contexts such as the kubedog
+// safety valve installed via execer.WithContext. A nil ctx is exactly exec.
+func (helm *execer) execWithContext(ctx context.Context, args []string, env map[string]string, overrideEnableLiveOutput *bool) ([]byte, error) {
+	runner := helm.runner
+	if ctx != nil {
+		runner = withRunnerCtx(runner, func(runnerCtx context.Context) context.Context {
+			return spanAttachedContext(runnerCtx, ctx)
+		})
+	}
+	return helm.execWithRunner(runner, args, env, overrideEnableLiveOutput)
+}
+
+func (helm *execer) execWithRunner(runner Runner, args []string, env map[string]string, overrideEnableLiveOutput *bool) ([]byte, error) {
+	runner = markHelmRunner(runner)
+
 	cmdargs := args
 	if len(helm.extra) > 0 {
 		cmdargs = append(cmdargs, helm.extra...)
@@ -1043,7 +1334,7 @@ func (helm *execer) exec(args []string, env map[string]string, overrideEnableLiv
 	if overrideEnableLiveOutput != nil {
 		enableLiveOutput = *overrideEnableLiveOutput
 	}
-	outBytes, err := helm.runner.Execute(helm.helmBinary, cmdargs, env, enableLiveOutput)
+	outBytes, err := runner.Execute(helm.helmBinary, cmdargs, env, enableLiveOutput)
 	return outBytes, err
 }
 
@@ -1060,7 +1351,7 @@ func (helm *execer) execStdIn(args []string, env map[string]string, stdin io.Rea
 	}
 	cmd := fmt.Sprintf("exec: %s %s", helm.helmBinary, strings.Join(cmdargs, " "))
 	helm.logger.Debug(cmd)
-	outBytes, err := helm.runner.ExecuteStdIn(helm.helmBinary, cmdargs, env, stdin)
+	outBytes, err := markHelmRunner(helm.runner).ExecuteStdIn(helm.helmBinary, cmdargs, env, stdin)
 	return outBytes, err
 }
 
@@ -1077,9 +1368,39 @@ func (helm *execer) azcli(name string) ([]byte, error) {
 	return outBytes, err
 }
 
+// dedupeWroteLines collapses repeated `wrote <path>` lines from helm-template
+// stdout into a single occurrence per path (first-seen order). Helm v4 emits
+// one line per resource document, so a multi-doc YAML produces N identical
+// lines for the same file path; the duplicates are pure noise.
+func dedupeWroteLines(out []byte) []byte {
+	if len(out) == 0 {
+		return out
+	}
+	lines := strings.Split(string(out), "\n")
+	seen := make(map[string]struct{}, len(lines))
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(line, "wrote ") {
+			if _, ok := seen[line]; ok {
+				continue
+			}
+			seen[line] = struct{}{}
+		}
+		kept = append(kept, line)
+	}
+	return []byte(strings.Join(kept, "\n"))
+}
+
 func (helm *execer) info(out []byte) {
-	if len(out) > 0 {
-		helm.logger.Infof("%s", out)
+	// Trim trailing newlines so the encoder's appended newline is the only
+	// one. Without this, helm stdout that ends in "\n" (e.g. a chart whose
+	// template renders only hooks) becomes a "\n" payload, and the encoder
+	// produces "\n\n" — extra blank lines that are very visible in
+	// timestamp-per-line CI logs. Skip the call entirely when the trim
+	// leaves nothing.
+	trimmed := bytes.TrimRight(out, "\n")
+	if len(trimmed) > 0 {
+		helm.logger.Infof("%s", trimmed)
 	}
 }
 
@@ -1140,16 +1461,24 @@ func resolveOciChart(ociChart string) (ociChartURL, ociChartTag string) {
 }
 
 func (helm *execer) ShowChart(chartPath string) (chart.Metadata, error) {
-	var helmArgs = []string{"show", "chart", chartPath}
-	enableLiveOutput := false
-	out, error := helm.exec(helmArgs, map[string]string{}, &enableLiveOutput)
-	if error != nil {
-		return chart.Metadata{}, error
+	return helm.ShowChartWithFlags(chartPath)
+}
+
+// ShowChartWithFlags runs `helm show chart` and unmarshals the resulting
+// Chart.yaml. Callers may pass additional helm flags (for example --version,
+// --plain-http, --registry-config, --ca-file, --insecure-skip-tls-verify).
+// When --version references a semver constraint, helm resolves it against the
+// registry and returns the concrete matching Chart.yaml, so callers can read
+// metadata.Version to obtain the resolved version.
+func (helm *execer) ShowChartWithFlags(chartPath string, flags ...string) (chart.Metadata, error) {
+	helmArgs := append([]string{"show", "chart", chartPath}, flags...)
+	out, err := helm.exec(helmArgs, map[string]string{})
+	if err != nil {
+		return chart.Metadata{}, err
 	}
 	var metadata chart.Metadata
-	error = yaml.Unmarshal(out, &metadata)
-	if error != nil {
-		return chart.Metadata{}, error
+	if err := yaml.Unmarshal(out, &metadata); err != nil {
+		return chart.Metadata{}, err
 	}
 	return metadata, nil
 }
