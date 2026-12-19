@@ -6,6 +6,7 @@
 - `helm list` is now invoked with `-o yaml` and its output is parsed into a structured release description instead of tab-separated text (#1043)
 - `helmfile sync` and `helmfile apply` now read the deployed chart version for the end-of-run summary via `helm history <release> --max 1` instead of a namespace-wide `helm list --filter ^<release>$` scan, which listed every release in the namespace after each installed release and slowed runs with many or history-heavy releases (#2915)
 - `--include-needs` now includes only the direct `needs` of the selected releases in every command. Previously `apply`, `sync`, `diff`, `template`, `lint` and `unittest` also included transitive needs (needs of needs), although the flag was documented as direct-only. Use `--include-transitive-needs` to keep including the whole dependency chain (#1003)
+- **Breaking for Go importers only:** `App.ForEachState`, `App.Wrap` (and the function it returns), `HelmState.SelectReleases`, `HelmState.GetSelectedReleases`, `HelmState.FilterReleases` and `HelmState.UpdateDeps` now take an `includeNeeds` flag before `includeTransitiveNeeds`, so that direct and transitive needs can be told apart. Code importing `github.com/helmfile/helmfile/pkg/app` or `pkg/state` must pass `includeNeeds` explicitly; pass `false` to keep the previous behavior. The CLI is unaffected beyond the `--include-needs` change above (#1003)
 
 ### Added
 
