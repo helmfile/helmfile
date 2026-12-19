@@ -323,7 +323,7 @@ func (h *cloningHelm) SetExtraArgs(args ...string) {
 func TestForEachStateGivesEachRunItsOwnHelmExecutor(t *testing.T) {
 	const numFiles = 3
 	files, _ := parallelHelmfiles(numFiles, "", "")
-	helm := &cloningHelm{}
+	helm := &cloningHelm{Helm: &exectest.Helm{}}
 
 	runWithParallelHelmfiles(t, helm, files, func(app *App) {
 		require.NoError(t, app.ForEachState(func(run *Run) (bool, []error) {
