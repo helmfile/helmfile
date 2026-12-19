@@ -3,10 +3,12 @@ package app
 import (
 	"bytes"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/helmfile/vals"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -165,7 +167,7 @@ releases:
 // files, which ForEachState visits on one goroutine per file. Run the tests
 // using it with -race to catch unsynchronized writes to the results that the
 // per-file callbacks gather.
-func runWithParallelHelmfiles(t *testing.T, helm *exectest.Helm, files map[string]string, do func(app *App)) {
+func runWithParallelHelmfiles(t *testing.T, helm helmexec.Interface, files map[string]string, do func(app *App)) {
 	t.Helper()
 
 	runWithLogCapture(t, "debug", func(t *testing.T, logger *zap.SugaredLogger) {
@@ -271,9 +273,10 @@ func TestDeferredErrorsWithParallelHelmfiles(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// The fake helm fails lint and unittest with an exit error for
 			// every release whose name contains "exiterror".
+			helm := &exectest.Helm{}
 			files, _ := parallelHelmfiles(numFiles, "-exiterror", tt.extra)
 
-			runWithParallelHelmfiles(t, &exectest.Helm{}, files, func(app *App) {
+			runWithParallelHelmfiles(t, helm, files, func(app *App) {
 				err := tt.run(app)
 
 				var multiErr *MultiError
@@ -282,6 +285,126 @@ func TestDeferredErrorsWithParallelHelmfiles(t *testing.T) {
 				for _, err := range multiErr.Errors {
 					require.Equal(t, helmexec.ExitError{Code: 1}, err)
 				}
+			})
+		})
+	}
+}
+
+// cloningHelm is an exectest fake that supports helmexec.Cloner like the real
+// executor does. Clone hands out a copy with extra args of its own, so a test
+// can tell whether the Runs share an executor: on a shared one, the extra args
+// set by the last Run overwrite those of the others.
+type cloningHelm struct {
+	*exectest.Helm
+
+	// extraArgs is written by the Run working with this executor only.
+	extraArgs []string
+
+	// clones is guarded by mu; only the executor handed to the App is cloned.
+	mu     sync.Mutex
+	clones []*cloningHelm
+}
+
+func (h *cloningHelm) Clone() helmexec.Interface {
+	clone := &cloningHelm{Helm: h.Helm}
+	h.mu.Lock()
+	h.clones = append(h.clones, clone)
+	h.mu.Unlock()
+	return clone
+}
+
+func (h *cloningHelm) SetExtraArgs(args ...string) {
+	h.extraArgs = args
+}
+
+// TestForEachStateGivesEachRunItsOwnHelmExecutor checks that the Runs of the
+// concurrently processed state files don't share an executor: the settings a
+// Run applies to its executor must not be visible to the other Runs.
+func TestForEachStateGivesEachRunItsOwnHelmExecutor(t *testing.T) {
+	const numFiles = 3
+	files, _ := parallelHelmfiles(numFiles, "", "")
+	helm := &cloningHelm{}
+
+	runWithParallelHelmfiles(t, helm, files, func(app *App) {
+		require.NoError(t, app.ForEachState(func(run *Run) (bool, []error) {
+			// Each Run tags its executor with its own state file.
+			run.helm.SetExtraArgs(filepath.Base(run.state.FilePath))
+			return true, nil
+		}, false))
+
+		helm.mu.Lock()
+		defer helm.mu.Unlock()
+		require.Len(t, helm.clones, numFiles)
+		seen := map[string]bool{}
+		for _, clone := range helm.clones {
+			require.Len(t, clone.extraArgs, 1)
+			seen[clone.extraArgs[0]] = true
+		}
+		for path := range files {
+			require.True(t, seen[filepath.Base(path)], "no Run kept the extra args set for %s", path)
+		}
+	})
+}
+
+// sequentialProbeHelm records, from within TemplateRelease, whether the App is
+// processing its state files one after another.
+type sequentialProbeHelm struct {
+	*exectest.Helm
+
+	app *App
+	mu  sync.Mutex
+	// sequential holds the value of app.SequentialHelmfiles observed by each
+	// TemplateRelease call, in call order.
+	sequential []bool
+}
+
+func (h *sequentialProbeHelm) TemplateRelease(name, chart string, flags ...string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sequential = append(h.sequential, h.app.SequentialHelmfiles)
+	return nil
+}
+
+// TestTemplateProcessesStatesSequentiallyWhenWritingToStdout checks that
+// `helmfile template` processes the state files one after another unless the
+// manifests are written to an output directory, so that the blocks of the
+// releases reach stdout in file order and well-formed.
+func TestTemplateProcessesStatesSequentiallyWhenWritingToStdout(t *testing.T) {
+	const numFiles = 3
+	files, names := parallelHelmfiles(numFiles, "", "")
+
+	tests := []struct {
+		name              string
+		outputDir         func(t *testing.T) string
+		outputDirTemplate string
+		wantSequential    bool
+	}{
+		{name: "stdout", wantSequential: true},
+		{name: "output dir", outputDir: func(t *testing.T) string { return t.TempDir() }, wantSequential: false},
+		{name: "output dir template", outputDirTemplate: filepath.Join(t.TempDir(), "{{ .Release.Name }}"), wantSequential: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var outputDir string
+			if tt.outputDir != nil {
+				outputDir = tt.outputDir(t)
+			}
+
+			helm := &sequentialProbeHelm{Helm: &exectest.Helm{ChartsMutex: &sync.Mutex{}}}
+
+			runWithParallelHelmfiles(t, helm, files, func(app *App) {
+				helm.app = app
+				require.NoError(t, app.Template(applyConfig{concurrency: 1, outputDir: outputDir, outputDirTemplate: tt.outputDirTemplate}))
+
+				helm.mu.Lock()
+				defer helm.mu.Unlock()
+				require.Len(t, helm.sequential, len(names))
+				for _, sequential := range helm.sequential {
+					assert.Equal(t, tt.wantSequential, sequential)
+				}
+				// The App is left as configured.
+				assert.False(t, app.SequentialHelmfiles)
 			})
 		})
 	}
