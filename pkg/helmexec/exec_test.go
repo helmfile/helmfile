@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2385,3 +2386,103 @@ func Test_LatestRevision(t *testing.T) {
 // The concrete execer must satisfy the capability interface, otherwise
 // HelmState silently falls back to the namespace-wide `helm list`.
 var _ ReleaseHistoryReader = (*execer)(nil)
+
+// The concrete execer must satisfy the capability interfaces the app package
+// type-asserts it to.
+var _ Cloner = (*execer)(nil)
+
+// Test_Clone_OwnsExtraArgsAndSharesGlobalState pins down what the app package
+// relies on when it hands a clone to every Run: a clone has its own extra args,
+// while the decrypted-secret cache and the unittest-plugin detection are shared
+// with the original through pointers.
+func Test_Clone_OwnsExtraArgsAndSharesGlobalState(t *testing.T) {
+	original := &execer{
+		extra:                []string{"--atomic"},
+		decryptedSecretMutex: &sync.Mutex{},
+		decryptedSecrets:     make(map[string]*decryptedSecret),
+		unittestPluginOnce:   &sync.Once{},
+	}
+
+	clone, ok := original.Clone().(*execer)
+	require.True(t, ok)
+
+	clone.SetExtraArgs("--post-renderer", "render.sh")
+	assert.Equal(t, []string{"--atomic"}, original.extra)
+	assert.Equal(t, []string{"--post-renderer", "render.sh"}, clone.extra)
+
+	assert.Same(t, original.decryptedSecretMutex, clone.decryptedSecretMutex)
+	assert.Same(t, original.unittestPluginOnce, clone.unittestPluginOnce)
+
+	clone.decryptedSecrets["secret"] = &decryptedSecret{}
+	assert.Contains(t, original.decryptedSecrets, "secret")
+}
+
+// Test_ExtraArgsUnchangedByRepoAndDependencyCommands covers the helm subcommands
+// that don't accept every extra arg. They must run on a copy of the executor with
+// the args adjusted: the adjusted args show up in the helm invocation, while the
+// executor shared by the concurrently processed releases and states keeps the
+// args SetExtraArgs installed, during and after the call.
+func Test_ExtraArgsUnchangedByRepoAndDependencyCommands(t *testing.T) {
+	extra := []string{"--atomic", "--post-renderer", "render.sh"}
+
+	tests := []struct {
+		name     string
+		run      func(helm *execer) error
+		wantArgs []string
+	}{
+		{
+			name: "add repo",
+			run: func(helm *execer) error {
+				return helm.AddRepo("myRepo", "https://repo.example.com/", "", "", "", "", "", "", false, false)
+			},
+			wantArgs: []string{"repo", "add", "myRepo", "https://repo.example.com/", "--force-update"},
+		},
+		{
+			name: "update repo",
+			run: func(helm *execer) error {
+				return helm.UpdateRepo()
+			},
+			wantArgs: []string{"repo", "update"},
+		},
+		{
+			name: "build deps",
+			run: func(helm *execer) error {
+				return helm.BuildDeps("myRelease", "charts/mychart")
+			},
+			wantArgs: []string{"dependency", "build", "charts/mychart"},
+		},
+		{
+			name: "update deps",
+			run: func(helm *execer) error {
+				return helm.UpdateDeps("charts/mychart")
+			},
+			wantArgs: []string{"dependency", "update", "charts/mychart"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var helm *execer
+			var calledArgs, extraDuringExec [][]string
+			helm = &execer{
+				helmBinary: "helm",
+				version:    semver.MustParse("v4.0.0"),
+				logger:     NewLogger(io.Discard, "debug"),
+				extra:      extra,
+				runner: &funcRunner{execute: func(_ string, args []string, _ map[string]string, _ bool) ([]byte, error) {
+					calledArgs = append(calledArgs, append([]string(nil), args...))
+					extraDuringExec = append(extraDuringExec, append([]string(nil), helm.extra...))
+					return []byte("helm output"), nil
+				}},
+			}
+
+			require.NoError(t, tt.run(helm))
+
+			require.Len(t, calledArgs, 1)
+			assert.Equal(t, tt.wantArgs, calledArgs[0])
+			// The executor's extra args are untouched while helm runs and once it returns.
+			assert.Equal(t, [][]string{extra}, extraDuringExec)
+			assert.Equal(t, extra, helm.extra)
+		})
+	}
+}
