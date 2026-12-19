@@ -2,10 +2,15 @@ package app
 
 import (
 	"bytes"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/helmfile/vals"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/helmfile/helmfile/pkg/exectest"
 	ffs "github.com/helmfile/helmfile/pkg/filesystem"
 	"github.com/helmfile/helmfile/pkg/helmexec"
 	"github.com/helmfile/helmfile/pkg/testhelper"
@@ -153,5 +158,131 @@ releases:
 	}
 	if !bytes.Contains([]byte(out), []byte("cache1")) {
 		t.Errorf("cache1 release not found in output:\n%s", out)
+	}
+}
+
+// runWithParallelHelmfiles runs do against an App reading the helmfile.d
+// files, which ForEachState visits on one goroutine per file. Run the tests
+// using it with -race to catch unsynchronized writes to the results that the
+// per-file callbacks gather.
+func runWithParallelHelmfiles(t *testing.T, helm *exectest.Helm, files map[string]string, do func(app *App)) {
+	t.Helper()
+
+	runWithLogCapture(t, "debug", func(t *testing.T, logger *zap.SugaredLogger) {
+		t.Helper()
+
+		valsRuntime, err := vals.New(vals.Options{CacheSize: 32})
+		require.NoError(t, err)
+
+		app := appWithFs(&App{
+			OverrideHelmBinary:              DefaultHelmBinary,
+			fs:                              ffs.DefaultFileSystem(),
+			OverrideKubeContext:             "default",
+			DisableKubeVersionAutoDetection: true,
+			Env:                             "default",
+			Logger:                          logger,
+			helms: map[helmKey]helmexec.Interface{
+				createHelmKey("helm", "default"): helm,
+			},
+			valsRuntime: valsRuntime,
+			FileOrDir:   "/path/to/helmfile.d",
+		}, files)
+
+		do(app)
+	})
+}
+
+// parallelHelmfiles returns the files of a helmfile.d directory holding
+// numFiles state files, each with a single release, along with the names of
+// those releases. The release of the i-th file is named app<i><nameSuffix> and
+// backed by the local chart charts/<name>; extra holds the indented YAML
+// lines appended to its spec.
+func parallelHelmfiles(numFiles int, nameSuffix, extra string) (map[string]string, []string) {
+	files := make(map[string]string, numFiles)
+	names := make([]string, 0, numFiles)
+	for i := range numFiles {
+		name := fmt.Sprintf("app%d%s", i, nameSuffix)
+		names = append(names, name)
+		files[fmt.Sprintf("/path/to/helmfile.d/%02d.yaml", i)] = fmt.Sprintf("releases:\n- name: %s\n  chart: charts/%s\n%s", name, name, extra)
+	}
+	return files, names
+}
+
+// TestDiffDetailedExitcodeWithParallelHelmfiles diffs a helmfile.d directory,
+// whose files are processed concurrently, and checks that the changes found
+// in every file are reported.
+func TestDiffDetailedExitcodeWithParallelHelmfiles(t *testing.T) {
+	const numFiles = 8
+
+	files, names := parallelHelmfiles(numFiles, "", "")
+	diffs := map[exectest.DiffKey]error{}
+	for _, name := range names {
+		diffs[exectest.DiffKey{Name: name, Chart: "charts/" + name, Flags: "--kube-context default --reset-values --detailed-exitcode"}] = helmexec.ExitError{Code: 2}
+	}
+
+	helm := &exectest.Helm{
+		FailOnUnexpectedDiff: true,
+		Diffs:                diffs,
+		DiffMutex:            &sync.Mutex{},
+		ChartsMutex:          &sync.Mutex{},
+		ReleasesMutex:        &sync.Mutex{},
+	}
+
+	runWithParallelHelmfiles(t, helm, files, func(app *App) {
+		diffErr := app.Diff(diffConfig{
+			concurrency:      1,
+			detailedExitcode: true,
+		})
+
+		require.Error(t, diffErr)
+		require.Equal(t, "Identified at least one change", diffErr.Error())
+		require.Equal(t, 2, diffErr.(*Error).Code())
+		require.Len(t, helm.Diffed, numFiles)
+	})
+}
+
+// TestDeferredErrorsWithParallelHelmfiles runs lint and unittest against a
+// helmfile.d directory, whose files are processed concurrently, and checks
+// that the failures reported by every file are collected.
+func TestDeferredErrorsWithParallelHelmfiles(t *testing.T) {
+	const numFiles = 8
+
+	tests := []struct {
+		name  string
+		extra string
+		run   func(app *App) error
+	}{
+		{
+			name: "lint",
+			run: func(app *App) error {
+				return app.Lint(applyConfig{concurrency: 1})
+			},
+		},
+		{
+			name:  "unittest",
+			extra: "  unitTests:\n  - tests/*_test.yaml\n",
+			run: func(app *App) error {
+				return app.Unittest(applyConfig{concurrency: 1})
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The fake helm fails lint and unittest with an exit error for
+			// every release whose name contains "exiterror".
+			files, _ := parallelHelmfiles(numFiles, "-exiterror", tt.extra)
+
+			runWithParallelHelmfiles(t, &exectest.Helm{}, files, func(app *App) {
+				err := tt.run(app)
+
+				var multiErr *MultiError
+				require.ErrorAs(t, err, &multiErr)
+				require.Len(t, multiErr.Errors, numFiles)
+				for _, err := range multiErr.Errors {
+					require.Equal(t, helmexec.ExitError{Code: 1}, err)
+				}
+			})
+		})
 	}
 }

@@ -222,14 +222,26 @@ func (helm *Helm) TestRelease(context helmexec.HelmContext, name string, flags .
 func (helm *Helm) Fetch(chart string, flags ...string) error {
 	return nil
 }
+
+// Unittest fails with an ExitError when the release name contains "exiterror",
+// so that the deferred-error path of `helmfile unittest` can be exercised.
 func (helm *Helm) Unittest(name, chart string, flags ...string) error {
+	if strings.Contains(name, "exiterror") {
+		return helmexec.ExitError{Code: 1}
+	}
 	if strings.Contains(name, "error") {
 		return errors.New("error")
 	}
 	helm.Unittested = append(helm.Unittested, Release{Name: name, Flags: flags})
 	return nil
 }
+
+// Lint fails with an ExitError when the release name contains "exiterror",
+// so that the deferred-error path of `helmfile lint` can be exercised.
 func (helm *Helm) Lint(name, chart string, flags ...string) error {
+	if strings.Contains(name, "exiterror") {
+		return helmexec.ExitError{Code: 1}
+	}
 	if strings.Contains(name, "error") {
 		return errors.New("error")
 	}
