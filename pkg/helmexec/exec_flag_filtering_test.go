@@ -326,3 +326,44 @@ func TestGetSupportedDependencyFlags_ContainsExpectedFlags(t *testing.T) {
 	// - "QPS" field becomes "--q-p-s" (not "--qps")
 	t.Logf("Total flags discovered via reflection: %d", len(supportedFlags))
 }
+
+// TestFilterDependencyFlags_SpaceSeparatedValues verifies that a value passed as its own
+// element (as argparser.CollectArgs splits "--flag value") follows its flag: it is kept
+// with a supported flag and dropped with an unsupported one.
+func TestFilterDependencyFlags_SpaceSeparatedValues(t *testing.T) {
+	testCases := []struct {
+		name     string
+		input    []string
+		expected []string
+	}{
+		{
+			name:     "value of a supported flag is kept",
+			input:    []string{"--repository-config", "/path/to/repositories.yaml"},
+			expected: []string{"--repository-config", "/path/to/repositories.yaml"},
+		},
+		{
+			name:     "value of a supported short flag is kept",
+			input:    []string{"-n", "default"},
+			expected: []string{"-n", "default"},
+		},
+		{
+			name:     "value of an unsupported flag is dropped",
+			input:    []string{"--timeout", "10m", "--debug"},
+			expected: []string{"--debug"},
+		},
+		{
+			name:     "supported flag does not swallow the next flag",
+			input:    []string{"--burst-limit", "200", "--timeout", "10m", "--keyring", "/path/to/keyring", "--wait"},
+			expected: []string{"--burst-limit", "200", "--keyring", "/path/to/keyring"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			output := filterDependencyUnsupportedFlags(tc.input)
+			if !reflect.DeepEqual(output, tc.expected) {
+				t.Errorf("filterDependencyUnsupportedFlags(%v) = %v, want %v", tc.input, output, tc.expected)
+			}
+		})
+	}
+}

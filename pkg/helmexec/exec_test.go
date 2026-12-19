@@ -695,6 +695,20 @@ exec: helm --kubeconfig config --kube-context dev dependency update ./chart/foo 
 	if buffer.String() != expected {
 		t.Errorf("helmexec.UpdateDeps()\nactual = %v\nexpect = %v", buffer.String(), expected)
 	}
+
+	buffer.Reset()
+	helm.SetExtraArgs("--repository-config", "/path/to/repositories.yaml", "--timeout", "10m")
+	err = helm.UpdateDeps("./chart/foo")
+	// the value of a kept flag stays with it, the value of a filtered flag goes with it
+	expected = `Updating dependency ./chart/foo
+exec: helm --kubeconfig config --kube-context dev dependency update ./chart/foo --repository-config /path/to/repositories.yaml
+`
+	if err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if buffer.String() != expected {
+		t.Errorf("helmexec.UpdateDeps()\nactual = %v\nexpect = %v", buffer.String(), expected)
+	}
 }
 
 func Test_BuildDeps(t *testing.T) {

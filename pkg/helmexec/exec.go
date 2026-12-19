@@ -599,7 +599,19 @@ func filterDependencyUnsupportedFlags(flags []string) []string {
 	})
 
 	filtered := make([]string, 0, len(flags))
+	// keepValue tracks whether the last flag was kept, so that a value passed as the
+	// next element (e.g. "--kube-context", "prod") follows its flag instead of being
+	// dropped on its own and leaving the flag without an argument.
+	keepValue := false
 	for _, flag := range flags {
+		if !strings.HasPrefix(flag, "-") {
+			if keepValue {
+				filtered = append(filtered, flag)
+			}
+			keepValue = false
+			continue
+		}
+
 		// Extract flag name without value (e.g., "--dry-run=server" -> "--dry-run")
 		flagName := flag
 		if before, _, ok := strings.Cut(flag, "="); ok {
@@ -618,6 +630,7 @@ func filterDependencyUnsupportedFlags(flags []string) []string {
 		if supported {
 			filtered = append(filtered, flag)
 		}
+		keepValue = supported && !strings.Contains(flag, "=")
 	}
 	return filtered
 }
