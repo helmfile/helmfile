@@ -196,7 +196,7 @@ func (a *App) peekDoctorContext(c DoctorConfigProvider) (llm.Config, []string, e
 			}
 		}
 		return false, nil
-	}, c.IncludeNeeds(), SetFilter(true))
+	}, c.IncludeNeeds(), c.IncludeTransitiveNeeds(), SetFilter(true))
 
 	return yamlLLM, releases, err
 }

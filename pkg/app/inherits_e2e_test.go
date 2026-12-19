@@ -33,7 +33,7 @@ func runSubhelmfileInheritsTest(t *testing.T, files map[string]string, app *App)
 		states[run.state.FilePath] = run.state
 		return false, []error{}
 	}
-	require.NoError(t, app.ForEachState(noop, false, SetFilter(true)))
+	require.NoError(t, app.ForEachState(noop, false, false, SetFilter(true)))
 	return states
 }
 

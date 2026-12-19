@@ -74,14 +74,16 @@ releases:
 		ChartsMutex: &sync.Mutex{},
 	}
 
-	// PrepareCharts uses opts.IncludeTransitiveNeeds to determine which releases
-	// to prepare charts for. When --include-needs is set, this should be true,
-	// matching c.IncludeNeeds() in the app layer.
+	// PrepareCharts uses opts.IncludeNeeds / opts.IncludeTransitiveNeeds to determine
+	// which releases to prepare charts for. With --include-needs only the direct
+	// needs are included (IncludeNeeds=true), matching what the app layer passes
+	// for c.IncludeNeeds() and c.IncludeTransitiveNeeds().
 	// OutputDirTemplate includes .OutputDir so charts go into tempDir (auto-cleaned
 	// by t.TempDir), not the global cache or CWD.
 	opts := ChartPrepareOptions{
 		SkipResolve:            true,
-		IncludeTransitiveNeeds: true,
+		IncludeNeeds:           true,
+		IncludeTransitiveNeeds: false,
 		Concurrency:            1,
 		OutputDirTemplate:      "{{ .OutputDir }}/{{ .Release.Name }}",
 	}
@@ -147,6 +149,7 @@ releases:
 
 	opts := ChartPrepareOptions{
 		SkipResolve:            true,
+		IncludeNeeds:           false,
 		IncludeTransitiveNeeds: false,
 		Concurrency:            1,
 		OutputDirTemplate:      "{{ .OutputDir }}/{{ .Release.Name }}",
@@ -193,8 +196,9 @@ releases:
 
 	st.Selectors = []string{"app=argocd"}
 
-	// With includeTransitiveNeeds=true (as PrepareCharts does when --include-needs is set)
-	selected, err := st.GetSelectedReleases(true)
+	// With --include-needs (includeNeeds=true, includeTransitiveNeeds=false):
+	// argocd-secrets is a direct need of argocd, so it is selected.
+	selected, err := st.GetSelectedReleases(true, false)
 	require.NoError(t, err)
 
 	names := make([]string, len(selected))
@@ -204,8 +208,8 @@ releases:
 	assert.Contains(t, names, "argocd", "selected releases should include argocd")
 	assert.Contains(t, names, "argocd-secrets", "selected releases should include the needed release argocd-secrets")
 
-	// With includeTransitiveNeeds=false (without --include-needs)
-	selectedFalse, err := st.GetSelectedReleases(false)
+	// Without --include-needs (includeNeeds=false, includeTransitiveNeeds=false)
+	selectedFalse, err := st.GetSelectedReleases(false, false)
 	require.NoError(t, err)
 
 	namesFalse := make([]string, len(selectedFalse))

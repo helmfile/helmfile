@@ -203,7 +203,7 @@ releases:
 
 	app, testFs := newDirFilterTestApp(t, files, "/workspace/helmfile.yaml", []string{"dir=opendesk/apps/openproject"})
 
-	err := app.ForEachState(Noop, false, SetFilter(true))
+	err := app.ForEachState(Noop, false, false, SetFilter(true))
 	assert.NoError(t, err)
 
 	childReads := 0
@@ -239,7 +239,7 @@ releases:
 
 	app, testFs := newDirFilterTestApp(t, files, "/workspace/root.yaml", []string{"dir=apps/openproject"})
 
-	err := app.ForEachState(Noop, false, SetFilter(true))
+	err := app.ForEachState(Noop, false, false, SetFilter(true))
 	assert.NoError(t, err)
 
 	reads := testFs.SuccessfulReads()
@@ -269,7 +269,7 @@ releases:
 		t.Run(selector, func(t *testing.T) {
 			app, _ := newDirFilterTestApp(t, files, "/workspace/root.yaml", []string{selector})
 
-			err := app.ForEachState(Noop, false, SetFilter(true))
+			err := app.ForEachState(Noop, false, false, SetFilter(true))
 			assert.Error(t, err, "dir=. and equivalents should be rejected at parse time")
 		})
 	}
@@ -338,7 +338,7 @@ releases:
 
 	var selected []string
 	err := app.ForEachState(func(run *Run) (bool, []error) {
-		releases, err := run.state.GetSelectedReleases(false)
+		releases, err := run.state.GetSelectedReleases(false, false)
 		if err != nil {
 			return false, []error{err}
 		}
@@ -346,7 +346,7 @@ releases:
 			selected = append(selected, r.Name)
 		}
 		return len(releases) > 0, nil
-	}, false, SetFilter(true))
+	}, false, false, SetFilter(true))
 	require.NoError(t, err)
 
 	leafReads := 0

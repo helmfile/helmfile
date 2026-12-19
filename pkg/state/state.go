@@ -1097,10 +1097,18 @@ func (st *HelmState) DetectReleasesToBeDeletedForDiffSummary(helm helmexec.Inter
 
 func (st *HelmState) DetectReleasesToBeDeletedForSync(helm helmexec.Interface, releases []ReleaseSpec) ([]ReleaseSpec, error) {
 	deleted := []ReleaseSpec{}
+	checked := make(map[string]bool)
+
 	for i := range releases {
 		release := releases[i]
 
 		if !release.Desired() {
+			id := ReleaseToID(&release)
+			if checked[id] {
+				continue
+			}
+			checked[id] = true
+
 			installed, _, err := st.isReleaseInstalled(st.createHelmContext(&release, 0), helm, release)
 			if err != nil {
 				return nil, err
@@ -1685,6 +1693,7 @@ type ChartPrepareOptions struct {
 	WaitForJobs            bool
 	OutputDir              string
 	OutputDirTemplate      string
+	IncludeNeeds           bool
 	IncludeTransitiveNeeds bool
 	Concurrency            int
 	KubeVersion            string
@@ -2372,7 +2381,7 @@ func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurre
 		}
 		*st = *updated
 	}
-	selected, err := st.GetSelectedReleases(opts.IncludeTransitiveNeeds)
+	selected, err := st.GetSelectedReleases(opts.IncludeNeeds, opts.IncludeTransitiveNeeds)
 	if err != nil {
 		return nil, nil, []error{err}
 	}
@@ -3856,16 +3865,16 @@ func (st *HelmState) absPath(p string) (string, error) {
 	return filepath.Abs(p)
 }
 
-func (st *HelmState) SelectReleases(includeTransitiveNeeds bool) ([]Release, error) {
+func (st *HelmState) SelectReleases(includeNeeds bool, includeTransitiveNeeds bool) ([]Release, error) {
 	values := st.Values()
-	rs, err := markExcludedReleases(st.Releases, st.Selectors, values, st.dirLabel(), includeTransitiveNeeds)
+	rs, err := markExcludedReleases(st.Releases, st.Selectors, values, st.dirLabel(), includeNeeds, includeTransitiveNeeds)
 	if err != nil {
 		return nil, err
 	}
 	return rs, nil
 }
 
-func markExcludedReleases(releases []ReleaseSpec, selectors []string, values map[string]any, dirLabel string, includeTransitiveNeeds bool) ([]Release, error) {
+func markExcludedReleases(releases []ReleaseSpec, selectors []string, values map[string]any, dirLabel string, includeNeeds bool, includeTransitiveNeeds bool) ([]Release, error) {
 	var filteredReleases []Release
 	filters := []ReleaseFilter{}
 	for _, label := range selectors {
@@ -3898,6 +3907,8 @@ func markExcludedReleases(releases []ReleaseSpec, selectors []string, values map
 	}
 	if includeTransitiveNeeds {
 		unmarkNeedsAndTransitives(filteredReleases, releases)
+	} else if includeNeeds {
+		unmarkNeedsDirectOnly(filteredReleases)
 	}
 	return filteredReleases, nil
 }
@@ -3963,41 +3974,82 @@ func unmarkNeedsAndTransitives(filteredReleases []Release, allReleases []Release
 	unmarkReleases(needsWithTranstives, filteredReleases)
 }
 
+func unmarkNeedsDirectOnly(filteredReleases []Release) {
+	directNeeds := collectDirectNeedsOnly(filteredReleases)
+	unmarkReleases(directNeeds, filteredReleases)
+}
+
+func collectDirectNeedsOnly(filteredReleases []Release) map[string]struct{} {
+	directNeeds := map[string]struct{}{}
+	for _, r := range filteredReleases {
+		if !r.Filtered {
+			for _, need := range r.ReleaseSpec.Needs {
+				// After ApplyOverrides/reformat(), need IDs are already fully-qualified
+				// (matching ReleaseToID format), so we collect them as-is.
+				directNeeds[need] = struct{}{}
+			}
+		}
+	}
+	return directNeeds
+}
+
 func collectAllNeedsWithTransitives(filteredReleases []Release, allReleases []ReleaseSpec) map[string]struct{} {
+	// Build an ID→ReleaseSpec map for efficient lookup by fully-qualified ID,
+	// avoiding cross-namespace ambiguity from name-based matching.
+	idToRelease := map[string]ReleaseSpec{}
+	for _, r := range allReleases {
+		idToRelease[ReleaseToID(&r)] = r
+	}
+
 	needsWithTranstives := map[string]struct{}{}
 	for _, r := range filteredReleases {
 		if !r.Filtered {
-			collectNeedsWithTransitives(r.ReleaseSpec, allReleases, needsWithTranstives)
+			collectNeedsWithTransitives(r.ReleaseSpec, idToRelease, needsWithTranstives)
 		}
 	}
 	return needsWithTranstives
 }
 
+// unmarkReleases unmarks the releases whose ID is in toUnmark.
+//
+// When a release with that ID is already selected, the other releases sharing the
+// same ID (e.g. the same release defined for several environments) are left filtered:
+// the need is already satisfied by the selected one, and unmarking the duplicates on
+// top of it would select the same ID more than once.
 func unmarkReleases(toUnmark map[string]struct{}, releases []Release) {
+	selectedIDs := map[string]struct{}{}
+	for _, r := range releases {
+		if !r.Filtered {
+			selectedIDs[ReleaseToID(&r.ReleaseSpec)] = struct{}{}
+		}
+	}
+
 	for i, r := range releases {
-		if _, ok := toUnmark[ReleaseToID(&r.ReleaseSpec)]; ok {
+		id := ReleaseToID(&r.ReleaseSpec)
+		_, need := toUnmark[id]
+		_, selected := selectedIDs[id]
+		if need && !selected {
 			releases[i].Filtered = false
 		}
 	}
 }
 
-func collectNeedsWithTransitives(release ReleaseSpec, allReleases []ReleaseSpec, needsWithTranstives map[string]struct{}) {
+func collectNeedsWithTransitives(release ReleaseSpec, idToRelease map[string]ReleaseSpec, needsWithTranstives map[string]struct{}) {
 	for _, id := range release.Needs {
 		if _, exists := needsWithTranstives[id]; !exists {
 			needsWithTranstives[id] = struct{}{}
-			releaseParts := strings.Split(id, "/")
-			releaseName := releaseParts[len(releaseParts)-1]
-			for _, r := range allReleases {
-				if r.Name == releaseName {
-					collectNeedsWithTransitives(r, allReleases, needsWithTranstives)
-				}
+			// After ApplyOverrides/reformat(), need IDs are already fully-qualified
+			// (matching ReleaseToID format), so we look up by full ID to avoid
+			// cross-namespace ambiguity when multiple releases share the same name.
+			if r, ok := idToRelease[id]; ok {
+				collectNeedsWithTransitives(r, idToRelease, needsWithTranstives)
 			}
 		}
 	}
 }
 
-func (st *HelmState) GetSelectedReleases(includeTransitiveNeeds bool) ([]ReleaseSpec, error) {
-	filteredReleases, err := st.SelectReleases(includeTransitiveNeeds)
+func (st *HelmState) GetSelectedReleases(includeNeeds bool, includeTransitiveNeeds bool) ([]ReleaseSpec, error) {
+	filteredReleases, err := st.SelectReleases(includeNeeds, includeTransitiveNeeds)
 	if err != nil {
 		return nil, err
 	}
@@ -4012,8 +4064,8 @@ func (st *HelmState) GetSelectedReleases(includeTransitiveNeeds bool) ([]Release
 }
 
 // FilterReleases allows for the execution of helm commands against a subset of the releases in the helmfile.
-func (st *HelmState) FilterReleases(includeTransitiveNeeds bool) error {
-	releases, err := st.GetSelectedReleases(includeTransitiveNeeds)
+func (st *HelmState) FilterReleases(includeNeeds bool, includeTransitiveNeeds bool) error {
+	releases, err := st.GetSelectedReleases(includeNeeds, includeTransitiveNeeds)
 	if err != nil {
 		return err
 	}
@@ -4095,7 +4147,7 @@ func (st *HelmState) ResolveDeps() (*HelmState, error) {
 }
 
 // UpdateDeps wrapper for updating dependencies on the releases
-func (st *HelmState) UpdateDeps(helm helmexec.Interface, includeTransitiveNeeds bool) []error {
+func (st *HelmState) UpdateDeps(helm helmexec.Interface, includeNeeds bool, includeTransitiveNeeds bool) []error {
 	var selected []ReleaseSpec
 
 	if len(st.Selectors) > 0 {
@@ -4103,7 +4155,7 @@ func (st *HelmState) UpdateDeps(helm helmexec.Interface, includeTransitiveNeeds 
 
 		// This and releasesNeedCharts ensures that we run operations like helm-dep-build and prepare-hook calls only on
 		// releases that are (1) selected by the selectors and (2) to be installed.
-		selected, err = st.GetSelectedReleases(includeTransitiveNeeds)
+		selected, err = st.GetSelectedReleases(includeNeeds, includeTransitiveNeeds)
 		if err != nil {
 			return []error{err}
 		}

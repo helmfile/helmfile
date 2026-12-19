@@ -330,7 +330,7 @@ func TestForEachStateGivesEachRunItsOwnHelmExecutor(t *testing.T) {
 			// Each Run tags its executor with its own state file.
 			run.helm.SetExtraArgs(filepath.Base(run.state.FilePath))
 			return true, nil
-		}, false))
+		}, false, false))
 
 		helm.mu.Lock()
 		defer helm.mu.Unlock()

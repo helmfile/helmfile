@@ -3763,7 +3763,7 @@ generated: 2019-05-16T15:42:45.50486+09:00
 	})
 	fs.Cwd = basePath
 	state = injectFs(state, fs)
-	errs := state.UpdateDeps(helm, false)
+	errs := state.UpdateDeps(helm, false, false)
 
 	want := []string{"/example", "./example", generatedDir}
 	if !reflect.DeepEqual(helm.Charts, want) {
@@ -3845,7 +3845,7 @@ generated: 2023-08-01T23:04:02Z
 	fs := testhelper.NewTestFs(map[string]string{})
 	fs.Cwd = basePath
 	state = injectFs(state, fs)
-	errs := state.UpdateDeps(helm, false)
+	errs := state.UpdateDeps(helm, false, false)
 	if len(errs) != 0 {
 		t.Fatalf("HelmState.UpdateDeps() - unexpected %d errors: %v", len(errs), errs)
 	}
@@ -4432,7 +4432,7 @@ func TestHelmState_NoReleaseMatched(t *testing.T) {
 				RenderedValues: map[string]any{},
 			}
 			state.Selectors = []string{tt.labels}
-			errs := state.FilterReleases(false)
+			errs := state.FilterReleases(false, false)
 			if (errs != nil) != tt.wantErr {
 				t.Errorf("ReleaseStatuses() for %s error = %v, wantErr %v", tt.name, errs, tt.wantErr)
 				return
@@ -8104,7 +8104,7 @@ func TestMarkExcludedReleases_UserDirLabelIsShadowed(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			releases := []ReleaseSpec{{Name: "foo", Labels: map[string]string{DirLabel: "apps/foo"}}}
 
-			got, err := markExcludedReleases(releases, []string{tt.selector}, nil, tt.dirLabel, false)
+			got, err := markExcludedReleases(releases, []string{tt.selector}, nil, tt.dirLabel, false, false)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			assert.Equal(t, tt.wantSelected, !got[0].Filtered)

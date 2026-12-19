@@ -100,7 +100,7 @@ type PlanOptions struct {
 }
 
 func (st *HelmState) PlanReleases(opts PlanOptions) ([][]Release, error) {
-	marked, err := st.SelectReleases(opts.IncludeTransitiveNeeds)
+	marked, err := st.SelectReleases(opts.IncludeNeeds, opts.IncludeTransitiveNeeds)
 	if err != nil {
 		return nil, err
 	}
@@ -141,10 +141,11 @@ func GroupReleasesByDependency(releases []Release, opts PlanOptions) ([][]Releas
 		idToReleases[id] = append(idToReleases[id], r)
 		idToIndex[id] = i
 
+		// After ApplyOverrides/reformat(), need IDs are already fully-qualified
+		// (matching ReleaseToID format), so we pass them as-is.
 		var needs []string
 		for i := 0; i < len(r.Needs); i++ {
-			n := r.Needs[i]
-			needs = append(needs, n)
+			needs = append(needs, r.Needs[i])
 		}
 		d.Add(id, dag.Dependencies(needs))
 	}
@@ -155,17 +156,24 @@ func GroupReleasesByDependency(releases []Release, opts PlanOptions) ([][]Releas
 	}
 
 	var selectedReleaseIDs []string
-
 	for _, r := range opts.SelectedReleases {
 		release := r
 		id := ReleaseToID(&release)
 		selectedReleaseIDs = append(selectedReleaseIDs, id)
 	}
 
+	// The needs of the selected releases must already be part of SelectedReleases:
+	// SelectReleases adds them according to --include-needs / --include-transitive-needs.
+	// So the DAG never pulls dependencies in on its own (WithDependencies) - doing so
+	// would always include the whole transitive chain, which is what --include-needs
+	// explicitly avoids. Validation of unmet needs is skipped only when the selection
+	// is allowed to miss the needs of needs, i.e. with --include-needs: the direct needs
+	// are selected, but their own needs are not.
+	skipDepValidation := opts.SkipNeeds || (opts.IncludeNeeds && !opts.IncludeTransitiveNeeds)
+
 	plan, err := d.Plan(dag.SortOptions{
 		Only:                selectedReleaseIDs,
-		WithDependencies:    opts.IncludeNeeds,
-		WithoutDependencies: opts.SkipNeeds,
+		WithoutDependencies: skipDepValidation,
 	})
 	if err != nil {
 		if ude, ok := err.(*dag.UnhandledDependencyError); ok {

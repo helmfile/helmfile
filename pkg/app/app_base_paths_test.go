@@ -48,7 +48,7 @@ func loadWithBasesConfiguring(
 		loaded = run.state
 		return false, []error{}
 	}
-	require.NoError(t, app.ForEachState(visit, false, SetFilter(true)))
+	require.NoError(t, app.ForEachState(visit, false, false, SetFilter(true)))
 	require.NotNil(t, loaded)
 
 	var warnings []string

@@ -153,6 +153,7 @@ ${kubectl} create namespace ${test_ns} || fail "Could not create namespace ${tes
 . ${dir}/test-cases/kubedog-tracking.sh
 . ${dir}/test-cases/lookup.sh
 . ${dir}/test-cases/issue-2712-rollback-on-failure.sh
+. ${dir}/test-cases/include-needs-transitive.sh
 
 # ALL DONE -----------------------------------------------------------------------------------------------------------
 

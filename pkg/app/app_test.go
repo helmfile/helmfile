@@ -124,7 +124,8 @@ releases:
 	err := app.ForEachState(
 		noop,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
@@ -178,7 +179,8 @@ BAZ: 4
 	err := app.ForEachState(
 		Noop,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
@@ -222,7 +224,8 @@ releases:
 	err := app.ForEachState(
 		Noop,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 	if err == nil {
 		t.Fatal("expected error did not occur")
@@ -309,7 +312,8 @@ func TestUpdateStrategyParamValidation(t *testing.T) {
 		err := app.ForEachState(
 			Noop,
 			false,
-			SetFilter(true),
+
+			false, SetFilter(true),
 		)
 
 		if c.isValid && err != nil {
@@ -361,7 +365,8 @@ releases:
 	err := app.ForEachState(
 		Noop,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
@@ -415,7 +420,8 @@ releases:
 			err := app.ForEachState(
 				Noop,
 				false,
-				SetFilter(true),
+
+				false, SetFilter(true),
 			)
 			if testcase.expectErr && err == nil {
 				t.Fatal("expected error did not occur")
@@ -483,7 +489,8 @@ releases:
 		err := app.ForEachState(
 			Noop,
 			false,
-			SetFilter(true),
+
+			false, SetFilter(true),
 		)
 		if testcase.expectErr && err == nil {
 			t.Errorf("error expected but not happened for name=%s", testcase.name)
@@ -539,7 +546,8 @@ releases:
 		err := app.ForEachState(
 			Noop,
 			false,
-			SetFilter(true),
+
+			false, SetFilter(true),
 		)
 		if testcase.expectErr && err == nil {
 			t.Errorf("error expected but not happened for environment=%s", testcase.name)
@@ -654,7 +662,8 @@ releases:
 			err := app.ForEachState(
 				collectReleases,
 				false,
-				SetFilter(true),
+
+				false, SetFilter(true),
 			)
 			if testcase.expectErr {
 				if err == nil {
@@ -979,7 +988,8 @@ func runFilterSubHelmFilesTests(testcases []struct {
 		err := app.ForEachState(
 			collectReleases,
 			false,
-			SetFilter(true),
+
+			false, SetFilter(true),
 		)
 		if testcase.expectErr {
 			if err == nil {
@@ -1069,7 +1079,8 @@ ns: INLINE_NS
 	err := app.ForEachState(
 		collectReleases,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 
 	if err != nil {
@@ -1167,6 +1178,7 @@ releases:
 		err := app.ForEachState(
 			collectReleases,
 			false,
+			false,
 			SetReverse(testcase.reverse),
 			SetFilter(true),
 		)
@@ -1234,7 +1246,8 @@ bar: "bar1"
 		err := app.ForEachState(
 			collectReleases,
 			false,
-			SetFilter(true),
+
+			false, SetFilter(true),
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1356,7 +1369,8 @@ x:
 			err := app.ForEachState(
 				collectReleases,
 				false,
-				SetFilter(true),
+
+				false, SetFilter(true),
 			)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -1425,7 +1439,7 @@ list:
 
 	expectNoCallsToHelm(app)
 
-	err := app.ForEachState(collectReleases, false, SetFilter(true))
+	err := app.ForEachState(collectReleases, false, false, SetFilter(true))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1469,7 +1483,8 @@ releases:
 	err := app.ForEachState(
 		collectReleases,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1526,7 +1541,8 @@ releases:
 			err := app.ForEachState(
 				collectReleases,
 				false,
-				SetFilter(true),
+
+				false, SetFilter(true),
 			)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -1576,7 +1592,8 @@ releases:
 	err := app.ForEachState(
 		collectReleases,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 
 	if err != nil {
@@ -1619,7 +1636,8 @@ releases:
 	err := app.ForEachState(
 		collectReleases,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 
 	expected := "in ./helmfile.yaml: duplicate release \"foo\" found in namespace \"foo\" in kubecontext \"default\": there were 2 releases named \"foo\" matching specified selector"
@@ -1666,7 +1684,8 @@ releases:
 	err := app.ForEachState(
 		collectReleases,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 
 	expected := "in ./helmfile.yaml: duplicate release \"foo\" found in namespace \"foo\" in kubecontext \"default\": there were 2 releases named \"foo\" matching specified selector"
@@ -2829,22 +2848,27 @@ func (a applyConfig) Description() string {
 
 type depsConfig struct {
 	skipRepos              bool
+	includeNeeds           bool
 	includeTransitiveNeeds bool
 }
 
-func (d depsConfig) SkipRepos() bool {
-	return d.skipRepos
+func (c depsConfig) SkipRepos() bool {
+	return c.skipRepos
 }
 
-func (d depsConfig) IncludeTransitiveNeeds() bool {
-	return d.includeTransitiveNeeds
+func (c depsConfig) IncludeNeeds() bool {
+	return c.includeNeeds
 }
 
-func (d depsConfig) Args() string {
+func (c depsConfig) IncludeTransitiveNeeds() bool {
+	return c.includeTransitiveNeeds
+}
+
+func (c depsConfig) Args() string {
 	return ""
 }
 
-func (d depsConfig) Concurrency() int {
+func (c depsConfig) Concurrency() int {
 	return 2
 }
 
@@ -4478,6 +4502,7 @@ releases:
 
 				depsErr := app.Deps(depsConfig{
 					skipRepos:              false,
+					includeNeeds:           false,
 					includeTransitiveNeeds: false,
 				})
 				switch {
@@ -5017,7 +5042,8 @@ releases:
 	err := app.ForEachState(
 		collectReleases,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -5090,7 +5116,8 @@ releases:
 	err := app.ForEachState(
 		collectReleases,
 		false,
-		SetFilter(true),
+
+		false, SetFilter(true),
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -5300,7 +5327,8 @@ func TestRenderYamlEnvVar(t *testing.T) {
 					return false, nil
 				},
 				false,
-				SetFilter(true),
+
+				false, SetFilter(true),
 			)
 
 			if tc.expectErr {
