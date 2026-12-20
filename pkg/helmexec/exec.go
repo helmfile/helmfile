@@ -639,6 +639,11 @@ var (
 // filterDependencyUnsupportedFlags filters flags to only those supported by helm dependency commands.
 // Uses reflection on helm's action.Dependency and cli.EnvSettings structs to dynamically
 // determine supported flags, avoiding hardcoded lists.
+//
+// argparser.CollectArgs emits a flag and a space-separated value as two elements
+// ("--keyring", "/path"), so an element that doesn't start with "-" counts as the
+// value of the element before it and follows its flag: kept when the flag is kept,
+// dropped when the flag is dropped.
 func filterDependencyUnsupportedFlags(flags []string) []string {
 	if len(flags) == 0 {
 		return flags
@@ -650,9 +655,8 @@ func filterDependencyUnsupportedFlags(flags []string) []string {
 	})
 
 	filtered := make([]string, 0, len(flags))
-	// keepValue tracks whether the last flag was kept, so that a value passed as the
-	// next element (e.g. "--kube-context", "prod") follows its flag instead of being
-	// dropped on its own and leaving the flag without an argument.
+	// keepValue is set by a kept flag that carries no inline value, so that the
+	// next element, its value, is kept with it.
 	keepValue := false
 	for _, flag := range flags {
 		if !strings.HasPrefix(flag, "-") {
@@ -664,10 +668,7 @@ func filterDependencyUnsupportedFlags(flags []string) []string {
 		}
 
 		// Extract flag name without value (e.g., "--dry-run=server" -> "--dry-run")
-		flagName := flag
-		if before, _, ok := strings.Cut(flag, "="); ok {
-			flagName = before
-		}
+		flagName, _, hasInlineValue := strings.Cut(flag, "=")
 
 		// Check if this flag or any prefix of it is supported
 		supported := false
@@ -681,7 +682,7 @@ func filterDependencyUnsupportedFlags(flags []string) []string {
 		if supported {
 			filtered = append(filtered, flag)
 		}
-		keepValue = supported && !strings.Contains(flag, "=")
+		keepValue = supported && !hasInlineValue
 	}
 	return filtered
 }

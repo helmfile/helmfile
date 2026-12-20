@@ -697,9 +697,9 @@ exec: helm --kubeconfig config --kube-context dev dependency update ./chart/foo 
 	}
 
 	buffer.Reset()
+	// The value of a kept flag stays with it, the value of a filtered flag goes with it
 	helm.SetExtraArgs("--repository-config", "/path/to/repositories.yaml", "--timeout", "10m")
 	err = helm.UpdateDeps("./chart/foo")
-	// the value of a kept flag stays with it, the value of a filtered flag goes with it
 	expected = `Updating dependency ./chart/foo
 exec: helm --kubeconfig config --kube-context dev dependency update ./chart/foo --repository-config /path/to/repositories.yaml
 `
@@ -816,6 +816,27 @@ v3.2.4+ge29ce2a
 	}
 	if buffer.String() != expected {
 		t.Errorf("helmexec.BuildDeps() should preserve global and dependency flags\nactual = %v\nexpect = %v", buffer.String(), expected)
+	}
+
+	// Test that a value passed as its own element follows its flag: kept with the
+	// supported --repository-config, dropped with the unsupported --timeout
+	buffer.Reset()
+	helm3Runner = mockRunner{output: []byte("v3.2.4+ge29ce2a")}
+	helm, err = New("helm", HelmExecOptions{}, logger, "config", "dev", &helm3Runner)
+	if err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	helm.SetExtraArgs("--repository-config", "/path/to/repositories.yaml", "--timeout", "10m")
+	err = helm.BuildDeps("foo", "./chart/foo", "--skip-refresh")
+	expected = `Building dependency release=foo, chart=./chart/foo
+exec: helm --kubeconfig config --kube-context dev dependency build ./chart/foo --skip-refresh --repository-config /path/to/repositories.yaml
+v3.2.4+ge29ce2a
+`
+	if err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if buffer.String() != expected {
+		t.Errorf("helmexec.BuildDeps() should keep the value of a preserved flag\nactual = %v\nexpect = %v", buffer.String(), expected)
 	}
 }
 
