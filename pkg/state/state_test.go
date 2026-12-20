@@ -8353,3 +8353,41 @@ func writeValuesOutput(t *testing.T, st *HelmState, opts WriteValuesOpts, got an
 	require.NoError(t, err)
 	require.NoError(t, yaml.Unmarshal(data, got))
 }
+
+// TestHelmState_UnittestReleases_InvalidPathSkipsRelease verifies that a
+// release whose unitTests list a path outside the chart directory is reported
+// and not unit-tested, rather than run with the paths that preceded the
+// invalid one, or with none at all.
+func TestHelmState_UnittestReleases_InvalidPathSkipsRelease(t *testing.T) {
+	tests := []struct {
+		name      string
+		unitTests []string
+	}{
+		{name: "invalid path only", unitTests: []string{"../tests"}},
+		{name: "invalid path after a valid one", unitTests: []string{"tests/a", "/abs/tests"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				basePath: "./",
+				Releases: []ReleaseSpec{
+					{Name: "bad", Chart: "test/chart", UnitTests: tt.unitTests},
+					{Name: "good", Chart: "test/chart", UnitTests: []string{"tests/good"}},
+				},
+				Env:            environment.Environment{Name: "default"},
+				RenderedValues: map[string]any{},
+				valsRuntime:    valsRuntime,
+				logger:         logger,
+			}
+			helm := &exectest.Helm{Version: semver.MustParse("3.18.6")}
+
+			errs := state.UnittestReleases(helm, nil, nil, 1)
+
+			require.Len(t, errs, 1)
+			assert.Contains(t, errs[0].Error(), `release "bad": unitTests path`)
+			assert.Equal(t, []exectest.Release{
+				{Name: "good", Flags: []string{"--file", "tests/good/*_test.yaml"}},
+			}, helm.Unittested)
+		})
+	}
+}

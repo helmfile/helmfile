@@ -3148,6 +3148,10 @@ func (st *HelmState) UnittestReleases(helm helmexec.Interface, additionalValues 
 			flags = append(flags, "--file", testPath)
 		}
 
+		if releaseErr {
+			continue
+		}
+
 		if len(errs) == 0 || !opts.FailFast {
 			if err := helm.Unittest(release.Name, release.ChartPathOrName(), flags...); err != nil {
 				errs = append(errs, err)
