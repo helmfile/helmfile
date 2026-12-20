@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/helmfile/chartify"
@@ -505,45 +506,67 @@ func (helm *execer) RegistryLogin(repository, username, password, caFile, certFi
 	return err
 }
 
-// kebabInitialisms are acronyms that end a word even when a lower-case
-// letter follows, as in Helm 3's action.Dependency.InsecureSkipTLSverify.
-var kebabInitialisms = []string{"TLS"}
+// kebabInitialisms are acronyms that always form a word of their own, even when a
+// lower-case letter follows. Helm 3 spells its field "InsecureSkipTLSverify", so
+// "TLS" must be split from "verify" to derive the --insecure-skip-tls-verify flag
+// that Helm 3 and Helm 4 both define.
+var kebabInitialisms = [...]string{"TLS"}
 
-// toKebabCase converts a PascalCase or camelCase string to kebab-case, keeping
-// a run of capitals (an acronym) together as one word.
-// e.g., "SkipRefresh" -> "skip-refresh", "KubeContext" -> "kube-context",
-// "PlainHTTP" -> "plain-http", "InsecureSkipTLSverify" -> "insecure-skip-tls-verify"
+// toKebabCase converts a PascalCase or camelCase identifier to kebab-case, keeping
+// an acronym together as one word.
+// e.g., "SkipRefresh" -> "skip-refresh", "PlainHTTP" -> "plain-http",
+// "HTTPServer" -> "http-server", "KubeTLSServerName" -> "kube-tls-server-name"
 func toKebabCase(s string) string {
 	r := []rune(s)
-	initialismAt := func(i int) int {
-		for _, w := range kebabInitialisms {
-			if strings.HasPrefix(string(r[i:]), w) {
-				return len(w)
-			}
-		}
-		return 0
-	}
-
 	var words []string
 	for i := 0; i < len(r); {
-		j := i + 1
-		switch {
-		case initialismAt(i) > 0:
-			j = i + initialismAt(i)
-		case unicode.IsUpper(r[i]) && j < len(r) && unicode.IsUpper(r[j]):
-			// An acronym runs until the capital that starts the next word.
-			for j < len(r) && unicode.IsUpper(r[j]) && (j+1 >= len(r) || !unicode.IsLower(r[j+1])) && initialismAt(j) == 0 {
-				j++
-			}
-		default:
-			for j < len(r) && !unicode.IsUpper(r[j]) {
-				j++
-			}
-		}
+		j := camelWordEnd(r, i)
 		words = append(words, strings.ToLower(string(r[i:j])))
 		i = j
 	}
 	return strings.Join(words, "-")
+}
+
+// camelWordEnd returns the index just past the camel-case word starting at r[i].
+// A word is a known initialism, or a run of capitals followed by the non-capital runes
+// up to the next capital. In a run of capitals, the last capital followed by a
+// lower-case letter starts the next word, as the "S" in "HTTPServer" does. Digits
+// never start a new word.
+func camelWordEnd(r []rune, i int) int {
+	if n := initialismLen(r, i); n > 0 {
+		return i + n
+	}
+	j := i + 1
+	if unicode.IsUpper(r[i]) {
+		for j < len(r) && isAcronymContinuation(r, j) {
+			j++
+		}
+	}
+	for j < len(r) && !unicode.IsUpper(r[j]) {
+		j++
+	}
+	return j
+}
+
+// isAcronymContinuation reports whether the capital at r[j] extends the acronym that
+// ends at r[j-1], instead of starting a word of its own.
+func isAcronymContinuation(r []rune, j int) bool {
+	if !unicode.IsUpper(r[j]) || initialismLen(r, j) > 0 {
+		return false
+	}
+	return j+1 == len(r) || !unicode.IsLower(r[j+1])
+}
+
+// initialismLen returns the length in runes of the initialism starting at r[i],
+// or 0 when none does.
+func initialismLen(r []rune, i int) int {
+	for _, w := range kebabInitialisms {
+		n := utf8.RuneCountInString(w)
+		if i+n <= len(r) && string(r[i:i+n]) == w {
+			return n
+		}
+	}
+	return 0
 }
 
 // getSupportedDependencyFlags returns a map of supported flags for helm dependency commands.
