@@ -38,12 +38,18 @@ func isHelm4Enabled() bool {
 	return os.Getenv("HELMFILE_HELM4") == "1"
 }
 
+// resetSupportedDependencyFlags drops the filter's cache of supported flags so that
+// the next call rebuilds it, which lets a test select the Helm version through the
+// HELMFILE_HELM4 environment variable first.
+func resetSupportedDependencyFlags() {
+	supportedDependencyFlagsOnce = sync.Once{}
+	supportedDependencyFlags = nil
+}
+
 // TestFilterDependencyFlags_AllGlobalFlags verifies that all global flags
 // from cli.EnvSettings are preserved by the filter
 func TestFilterDependencyFlags_AllGlobalFlags(t *testing.T) {
-	// Reset the cache to ensure we use the correct Helm version's flags
-	supportedDependencyFlagsOnce = sync.Once{}
-	supportedDependencyFlags = nil
+	resetSupportedDependencyFlags()
 
 	// Get all expected global flag names using reflection on the appropriate Helm version
 	var envType reflect.Type
@@ -90,9 +96,7 @@ func TestFilterDependencyFlags_AllGlobalFlags(t *testing.T) {
 // TestFilterDependencyFlags_AllDependencyFlags verifies that all dependency-specific flags
 // from action.Dependency are preserved by the filter
 func TestFilterDependencyFlags_AllDependencyFlags(t *testing.T) {
-	// Reset the cache to ensure we use the correct Helm version's flags
-	supportedDependencyFlagsOnce = sync.Once{}
-	supportedDependencyFlags = nil
+	resetSupportedDependencyFlags()
 
 	// Get all expected dependency flag names using reflection on the appropriate Helm version
 	var depType reflect.Type
@@ -133,8 +137,9 @@ func TestFilterDependencyFlags_AllDependencyFlags(t *testing.T) {
 }
 
 // TestFilterDependencyFlags_FlagWithEqualsValue tests flags with = syntax
-// Note: Current implementation has a known limitation with flags using = syntax
-// (e.g., --namespace=default). Users should use space-separated form (--namespace default).
+// The filter matches flag names only: it strips "=value" before matching, and a
+// value given as a separate word (e.g. "--namespace default") matches no flag name
+// and is dropped. Pass values with "=" (e.g. "-n=default") to keep them.
 func TestFilterDependencyFlags_FlagWithEqualsValue(t *testing.T) {
 	testCases := []struct {
 		name     string
@@ -148,10 +153,10 @@ func TestFilterDependencyFlags_FlagWithEqualsValue(t *testing.T) {
 			expected: []string{},
 		},
 		{
-			name:     "namespace with equals syntax is currently filtered (known limitation)",
+			name:     "namespace is filtered because only -n is registered (known limitation)",
 			input:    []string{"--namespace=default"},
-			expected: []string{}, // Known limitation: flags with = are not matched
-			note:     "Workaround: use --namespace default (space-separated)",
+			expected: []string{}, // EnvSettings.namespace is unexported, so --namespace is never derived
+			note:     "Workaround: use -n=default",
 		},
 		{
 			name:     "debug flag should be preserved",
@@ -185,24 +190,23 @@ func TestFilterDependencyFlags_FlagWithEqualsValue(t *testing.T) {
 }
 
 // TestFilterDependencyFlags_MixedFlags tests a mix of supported and unsupported flags
-// Note: Flags with = syntax have known limitations (see TestFilterDependencyFlags_FlagWithEqualsValue)
+// Note: "--namespace=default" is filtered because only "-n" is registered for the namespace
 func TestFilterDependencyFlags_MixedFlags(t *testing.T) {
 	input := []string{
 		"--debug",             // global: keep
 		"--dry-run=server",    // template: filter
 		"--verify",            // dependency: keep
 		"--wait",              // template: filter
-		"--namespace=default", // global: keep (but filtered due to = syntax limitation)
+		"--namespace=default", // global: filter, only "-n" is registered for the namespace
 		"--kube-context=prod", // global: keep
 		"--atomic",            // template: filter
 		"--keyring=/path",     // dependency: keep
 	}
 
-	// Expected reflects current behavior with known limitation for --namespace=
 	expected := []string{
 		"--debug",
 		"--verify",
-		"--kube-context=prod", // Works because --kube- prefix matches
+		"--kube-context=prod",
 		"--keyring=/path",
 	}
 
@@ -210,7 +214,7 @@ func TestFilterDependencyFlags_MixedFlags(t *testing.T) {
 
 	if !reflect.DeepEqual(output, expected) {
 		t.Errorf("filterDependencyUnsupportedFlags() =\n%v\nwant:\n%v", output, expected)
-		t.Logf("Note: --namespace=default not preserved due to known limitation with = syntax")
+		t.Logf("Note: --namespace=default not preserved because only \"-n\" is registered for the namespace")
 	}
 }
 
@@ -248,30 +252,42 @@ func TestFilterDependencyFlags_TemplateSpecificFlags(t *testing.T) {
 	}
 }
 
-// TestToKebabCase tests the toKebabCase conversion function
-// Note: Current implementation has limitations with consecutive uppercase letters (acronyms)
+// TestToKebabCase tests the toKebabCase conversion function, in particular the
+// handling of acronyms and of the initialisms listed in kebabInitialisms.
 func TestToKebabCase(t *testing.T) {
 	testCases := []struct {
 		input    string
 		expected string
-		note     string
 	}{
-		{"SkipRefresh", "skip-refresh", ""},
-		{"KubeContext", "kube-context", ""},
-		{"BurstLimit", "burst-limit", ""},
-		{"QPS", "q-p-s", "Known limitation: consecutive caps become separate words"},
-		{"Debug", "debug", ""},
-		{"InsecureSkipTLSverify", "insecure-skip-t-l-sverify", "Known limitation: TLS acronym"},
-		{"RepositoryConfig", "repository-config", ""},
+		// Plain words
+		{"", ""},
+		{"A", "a"},
+		{"Debug", "debug"},
+		{"SkipRefresh", "skip-refresh"},
+		{"KubeContext", "kube-context"},
+		{"kubeContext", "kube-context"},
+		{"BurstLimit", "burst-limit"},
+		{"RepositoryConfig", "repository-config"},
+		// An acronym is one word, wherever it is
+		{"QPS", "qps"},
+		{"UserID", "user-id"},
+		{"XMLParser", "xml-parser"},
+		{"HTTPServer", "http-server"},
+		{"HTTP2Client", "http2-client"}, // digits never start a new word
+		{"PlainHTTP", "plain-http"},
+		{"KubeInsecureSkipTLSVerify", "kube-insecure-skip-tls-verify"},
+		// An initialism is a word of its own even when a lower-case letter follows.
+		// InsecureSkipTLSverify is Helm 3's spelling of the field, Helm 4 spells it
+		// InsecureSkipTLSVerify; both must map to the --insecure-skip-tls-verify flag.
+		{"KubeTLSServerName", "kube-tls-server-name"},
+		{"InsecureSkipTLSverify", "insecure-skip-tls-verify"},
+		{"InsecureSkipTLSVerify", "insecure-skip-tls-verify"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.input, func(t *testing.T) {
 			output := toKebabCase(tc.input)
 			if output != tc.expected {
-				if tc.note != "" {
-					t.Logf("Note: %s", tc.note)
-				}
 				t.Errorf("toKebabCase(%s) = %s, want %s", tc.input, output, tc.expected)
 			}
 		})
@@ -312,6 +328,9 @@ func TestGetSupportedDependencyFlags_ContainsExpectedFlags(t *testing.T) {
 		"-n", // Short form is added explicitly
 		"--kube-context",
 		"--burst-limit",
+		"--insecure-skip-tls-verify",
+		"--plain-http",
+		"--qps",
 	}
 
 	for _, flag := range expectedFlags {
@@ -320,9 +339,59 @@ func TestGetSupportedDependencyFlags_ContainsExpectedFlags(t *testing.T) {
 		}
 	}
 
-	// Note: Some flags may not be present due to toKebabCase limitations
-	// - "Namespace" field becomes "--namespace" but may not match "--namespace="
-	// - "Kubeconfig" field becomes "--kubeconfig"
-	// - "QPS" field becomes "--q-p-s" (not "--qps")
+	// Not every helm flag is derived: "--namespace" is not, because EnvSettings.namespace
+	// is unexported (only "-n" is registered), and KubeConfig yields "--kube-config"
+	// rather than helm's "--kubeconfig".
 	t.Logf("Total flags discovered via reflection: %d", len(supportedFlags))
+}
+
+// TestGetSupportedDependencyFlags_AcronymFlags verifies that dependency flags whose
+// field names contain an acronym are found for both Helm 3 and Helm 4, so that e.g.
+// --plain-http is passed to helm dependency build instead of being dropped.
+func TestGetSupportedDependencyFlags_AcronymFlags(t *testing.T) {
+	for _, helm4 := range []string{"", "1"} {
+		t.Run("HELMFILE_HELM4="+helm4, func(t *testing.T) {
+			t.Setenv("HELMFILE_HELM4", helm4)
+			supportedFlags := getSupportedDependencyFlags()
+			for _, flag := range []string{"--insecure-skip-tls-verify", "--plain-http", "--qps"} {
+				if !supportedFlags[flag] {
+					t.Errorf("expected flag %s not found in supported flags map", flag)
+				}
+			}
+		})
+	}
+}
+
+// TestFilterDependencyFlags_AcronymFlags verifies end to end that the flags whose
+// names contain an acronym survive the dependency flag filter for both Helm
+// versions, while template-specific flags are still dropped.
+func TestFilterDependencyFlags_AcronymFlags(t *testing.T) {
+	input := []string{
+		"--plain-http",               // dependency: keep
+		"--insecure-skip-tls-verify", // dependency: keep
+		"--qps",                      // global: keep
+		"--kube-tls-server-name=x",   // global: keep
+		"--wait",                     // template: filter
+	}
+	expected := []string{
+		"--plain-http",
+		"--insecure-skip-tls-verify",
+		"--qps",
+		"--kube-tls-server-name=x",
+	}
+
+	for _, helm4 := range []string{"", "1"} {
+		t.Run("HELMFILE_HELM4="+helm4, func(t *testing.T) {
+			t.Setenv("HELMFILE_HELM4", helm4)
+			// Rebuild the filter's cache for the Helm version selected above, and drop
+			// it again afterwards so that later tests use their own Helm version.
+			resetSupportedDependencyFlags()
+			t.Cleanup(resetSupportedDependencyFlags)
+
+			output := filterDependencyUnsupportedFlags(input)
+			if !reflect.DeepEqual(output, expected) {
+				t.Errorf("filterDependencyUnsupportedFlags(%v) =\n%v\nwant:\n%v", input, output, expected)
+			}
+		})
+	}
 }

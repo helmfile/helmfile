@@ -35,6 +35,7 @@
 ### Fixed
 
 - A sub-helmfile with `inherits: [environments]` now applies the parent environment's `kubeContext` to its releases; they used to ignore it. The sub-helmfile's own `kubeContext` for that environment still wins, as its values do. For the same reason, in a multi-document helmfile `.Environment.KubeContext` now renders the later document's `kubeContext`, the one helm already received, instead of the first document's (#2928)
+- Fix `--plain-http`, `--insecure-skip-tls-verify` and `--qps` being silently dropped from the `helm dependency build` / `helm dependency update` calls made for local charts, which made building a chart whose dependencies live in a plain-HTTP or self-signed OCI registry fail. The supported-flag list is derived from helm's Go struct field names, and fields with an acronym such as `PlainHTTP` were mangled into `--plain-h-t-t-p`; the global `--kube-tls-server-name` and `--kube-insecure-skip-tls-verify` flags were affected as well (#2981)
 
 ## [1.4.1] - 2026-03-03
 
