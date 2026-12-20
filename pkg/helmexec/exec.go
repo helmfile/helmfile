@@ -850,6 +850,10 @@ func (helm *execer) LatestRevision(context HelmContext, name string, flags ...st
 	return release, nil
 }
 
+// DecryptSecret decrypts the secret file at name with the helm secrets plugin,
+// writes the result to a temporary file and returns the path of that file.
+// Every file is decrypted only once: later calls for the same file get the
+// content or the error of the first call.
 func (helm *execer) DecryptSecret(context HelmContext, name string, flags ...string) (string, error) {
 	absPath, err := filepath.Abs(name)
 	if err != nil {
@@ -857,78 +861,91 @@ func (helm *execer) DecryptSecret(context HelmContext, name string, flags ...str
 	}
 
 	helm.logger.Debugf("Preparing to decrypt secret %v", absPath)
+
+	content, err := helm.decryptSecretWithCache(context, absPath, flags)
+	if err != nil {
+		return "", err
+	}
+
+	return helm.writeDecryptedSecret(name, absPath, content)
+}
+
+// decryptSecretWithCache returns the decrypted content of the secret file at
+// absPath, running the helm secrets plugin if the file is not in the cache yet.
+// Both the content and the error of that first decryption are stored in the
+// cache, so that every call for the same file gets the same result.
+func (helm *execer) decryptSecretWithCache(context HelmContext, absPath string, flags []string) ([]byte, error) {
 	helm.decryptedSecretMutex.Lock()
 
 	secret, ok := helm.decryptedSecrets[absPath]
-
-	// Cache miss
-	if !ok {
-		secret = &decryptedSecret{}
-		helm.decryptedSecrets[absPath] = secret
-
-		secret.mutex.Lock()
-		defer secret.mutex.Unlock()
-		helm.decryptedSecretMutex.Unlock()
-
-		helm.logger.Infof("Decrypting secret %v", absPath)
-		preArgs := make([]string, 0)
-		env := make(map[string]string)
-		// Use version-specific cli based on detected Helm version
-		var pluginsDir string
-		if helm.IsHelm3() {
-			pluginsDir = cliv3.New().PluginsDirectory
-		} else {
-			pluginsDir = cliv4.New().PluginsDirectory
-		}
-		pluginVersion, err := GetPluginVersion("secrets", pluginsDir)
-		if err != nil {
-			secret.err = err
-			return "", err
-		}
-		secretArg := "view"
-		// helm secret view command. The helm secret decrypt command is a drop-in replacement in 4.0.0 version
-		if pluginVersion.Major() > 3 {
-			secretArg = "decrypt"
-		}
-		enableLiveOutput := false
-		secretBytes, err := helm.execWithContext(context.Ctx, append(append(preArgs, "secrets", secretArg, absPath), flags...), env, &enableLiveOutput)
-		if err != nil {
-			secret.err = err
-			return "", err
-		}
-
-		// When the source encrypted file is not a yaml file AND helm secrets < 4
-		// secrets plugin returns a yaml file with all the content in a yaml `data` key
-		// which isn't parsable from an hcl perspective
-		if strings.HasSuffix(name, ".hcl") && pluginVersion.Major() < 4 {
-			type helmSecretDataV3 struct {
-				Data string `yaml:"data"`
-			}
-			var data helmSecretDataV3
-			err := yaml.Unmarshal(secretBytes, &data)
-			if err != nil {
-				return "", fmt.Errorf("Could not unmarshall helm secret plugin V3 decrypted file to a yaml string\n"+
-					"You may consider upgrading your helm secrets plugin to >4.0.\n %s", err.Error())
-			}
-			secretBytes = []byte(data.Data)
-		}
-
-		secret.bytes = secretBytes
-	} else {
-		// Cache hit
+	if ok {
 		helm.logger.Debugf("Found secret in cache %v", absPath)
-
 		secret.mutex.RLock()
 		helm.decryptedSecretMutex.Unlock()
 		defer secret.mutex.RUnlock()
 
-		if secret.err != nil {
-			return "", secret.err
-		}
+		return secret.bytes, secret.err
 	}
 
-	tempFile := helm.writeTempFile
+	secret = &decryptedSecret{}
+	helm.decryptedSecrets[absPath] = secret
+	secret.mutex.Lock()
+	helm.decryptedSecretMutex.Unlock()
+	defer secret.mutex.Unlock()
 
+	helm.logger.Infof("Decrypting secret %v", absPath)
+	secret.bytes, secret.err = helm.decryptSecret(context, absPath, flags)
+	return secret.bytes, secret.err
+}
+
+// decryptSecret runs the helm secrets plugin on the file at absPath and returns
+// the decrypted content.
+func (helm *execer) decryptSecret(context HelmContext, absPath string, flags []string) ([]byte, error) {
+	// Use version-specific cli based on detected Helm version
+	var pluginsDir string
+	if helm.IsHelm3() {
+		pluginsDir = cliv3.New().PluginsDirectory
+	} else {
+		pluginsDir = cliv4.New().PluginsDirectory
+	}
+	pluginVersion, err := GetPluginVersion("secrets", pluginsDir)
+	if err != nil {
+		return nil, err
+	}
+	secretArg := "view"
+	// helm secret view command. The helm secret decrypt command is a drop-in replacement in 4.0.0 version
+	if pluginVersion.Major() > 3 {
+		secretArg = "decrypt"
+	}
+	args := append([]string{"secrets", secretArg, absPath}, flags...)
+	enableLiveOutput := false
+	secretBytes, err := helm.execWithContext(context.Ctx, args, map[string]string{}, &enableLiveOutput)
+	if err != nil {
+		return nil, err
+	}
+
+	// When the source encrypted file is not a yaml file AND helm secrets < 4
+	// secrets plugin returns a yaml file with all the content in a yaml `data` key
+	// which isn't parsable from an hcl perspective
+	if !strings.HasSuffix(absPath, ".hcl") || pluginVersion.Major() >= 4 {
+		return secretBytes, nil
+	}
+
+	type helmSecretDataV3 struct {
+		Data string `yaml:"data"`
+	}
+	var data helmSecretDataV3
+	if err := yaml.Unmarshal(secretBytes, &data); err != nil {
+		return nil, fmt.Errorf("Could not unmarshall helm secret plugin V3 decrypted file to a yaml string\n"+
+			"You may consider upgrading your helm secrets plugin to >4.0.\n %w", err)
+	}
+	return []byte(data.Data), nil
+}
+
+// writeDecryptedSecret writes content to a temporary file next to the secret
+// file at name and returns the path of that file.
+func (helm *execer) writeDecryptedSecret(name, absPath string, content []byte) (string, error) {
+	tempFile := helm.writeTempFile
 	if tempFile == nil {
 		tempFile = func(content []byte) (string, error) {
 			dir := filepath.Dir(name)
@@ -950,14 +967,14 @@ func (helm *execer) DecryptSecret(context HelmContext, name string, flags ...str
 		}
 	}
 
-	tmpFileName, err := tempFile(secret.bytes)
+	tmpFileName, err := tempFile(content)
 	if err != nil {
 		return "", err
 	}
 
 	helm.logger.Debugf("Decrypted %s into %s", absPath, tmpFileName)
 
-	return tmpFileName, err
+	return tmpFileName, nil
 }
 
 func (helm *execer) TemplateRelease(name string, chart string, flags ...string) error {
