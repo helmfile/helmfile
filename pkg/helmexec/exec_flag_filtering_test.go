@@ -137,9 +137,10 @@ func TestFilterDependencyFlags_AllDependencyFlags(t *testing.T) {
 }
 
 // TestFilterDependencyFlags_FlagWithEqualsValue tests flags with = syntax
-// The filter matches flag names only: it strips "=value" before matching, and a
-// value given as a separate word (e.g. "--namespace default") matches no flag name
-// and is dropped. Pass values with "=" (e.g. "-n=default") to keep them.
+// The filter matches flag names only: it strips "=value" before matching, and a value
+// given as a separate word follows its flag (see TestFilterDependencyFlags_SpaceSeparatedValues).
+// "--namespace" is not registered (only "-n" is), so both "--namespace=default" and
+// "--namespace default" are dropped.
 func TestFilterDependencyFlags_FlagWithEqualsValue(t *testing.T) {
 	testCases := []struct {
 		name     string
@@ -184,6 +185,67 @@ func TestFilterDependencyFlags_FlagWithEqualsValue(t *testing.T) {
 				}
 				t.Errorf("filterDependencyUnsupportedFlags(%v) = %v, want %v",
 					tc.input, output, tc.expected)
+			}
+		})
+	}
+}
+
+// TestFilterDependencyFlags_SpaceSeparatedValues verifies that a value passed as its own
+// element follows its flag, as argparser.CollectArgs emits "--flag value" as two elements:
+// the value is kept with a supported flag and dropped with an unsupported one.
+func TestFilterDependencyFlags_SpaceSeparatedValues(t *testing.T) {
+	testCases := []struct {
+		name     string
+		input    []string
+		expected []string
+	}{
+		{
+			name:     "value of a supported flag is kept",
+			input:    []string{"--repository-config", "/path/to/repositories.yaml"},
+			expected: []string{"--repository-config", "/path/to/repositories.yaml"},
+		},
+		{
+			name:     "value of a supported short flag is kept",
+			input:    []string{"-n", "default"},
+			expected: []string{"-n", "default"},
+		},
+		{
+			name:     "value of an unsupported flag is dropped with it",
+			input:    []string{"--timeout", "10m", "--debug"},
+			expected: []string{"--debug"},
+		},
+		{
+			name:     "value of an unregistered flag is dropped with it",
+			input:    []string{"--namespace", "default", "-n", "default"},
+			expected: []string{"-n", "default"},
+		},
+		{
+			name: "supported flag does not swallow the next flag",
+			input: []string{
+				"--burst-limit", "200",
+				"--timeout", "10m",
+				"--keyring", "/path/to/keyring",
+				"--wait",
+			},
+			expected: []string{"--burst-limit", "200", "--keyring", "/path/to/keyring"},
+		},
+		{
+			name:     "flag with an inline value does not take the next element as its value",
+			input:    []string{"--keyring=/path/to/keyring", "orphan", "--debug"},
+			expected: []string{"--keyring=/path/to/keyring", "--debug"},
+		},
+		{
+			name:     "value without a flag before it is dropped",
+			input:    []string{"orphan", "--debug"},
+			expected: []string{"--debug"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			output := filterDependencyUnsupportedFlags(tc.input)
+			if !reflect.DeepEqual(output, tc.expected) {
+				t.Errorf("filterDependencyUnsupportedFlags(%v) = %v, want %v", tc.input, output, tc.expected)
 			}
 		})
 	}
