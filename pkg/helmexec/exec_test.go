@@ -937,34 +937,81 @@ Decrypted %s/secretName.yaml.gotmpl into %s
 	}
 }
 
-// A failure to parse the output of helm-secrets < 4 for an .hcl secret must be
-// returned for every call, not only for the first one that found the file
-// missing from the cache.
-func Test_DecryptSecretHCLParseErrorIsCached(t *testing.T) {
-	t.Setenv("HELM_PLUGINS", "../../test/plugins/secrets/3.15.0")
+// Every failure of the first decryption of a secret must be returned by later
+// calls for the same file too, rather than leaving an empty decrypted secret
+// in the cache that is written and returned as a success.
+func Test_DecryptSecretErrorIsCached(t *testing.T) {
+	tests := []struct {
+		name       string
+		pluginsDir string
+		version    string
+		secret     string
+		output     []byte
+		err        error
+		wantErr    string
+	}{
+		{
+			name:       "secrets plugin is not installed",
+			pluginsDir: t.TempDir(),
+			version:    "v4.0.1",
+			secret:     "secret.yaml",
+			wantErr:    "plugin secrets not installed",
+		},
+		{
+			name:       "helm secrets fails",
+			pluginsDir: "../../test/plugins/secrets/4.7.4",
+			version:    "v4.0.1",
+			secret:     "secret.yaml",
+			err:        errTransientNet,
+			wantErr:    "transient network error",
+		},
+		{
+			name:       "output of helm secrets < 4 for an .hcl secret cannot be parsed",
+			pluginsDir: "../../test/plugins/secrets/3.15.0",
+			version:    "v3.20.0",
+			secret:     "secret.hcl",
+			output:     []byte("- not a map"),
+			wantErr:    "Could not unmarshall helm secret plugin V3",
+		},
+	}
 
-	logger := NewLogger(io.Discard, "debug")
-	runner := &mockRunner{
-		versionOutput: []byte("v3.20.0"),
-		output:        []byte("- not a map"),
-	}
-	helm, err := New("helm", HelmExecOptions{}, logger, "config", "dev", runner)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	var written [][]byte
-	helm.writeTempFile = func(content []byte) (string, error) {
-		written = append(written, content)
-		return "path/to/temp/file", nil
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HELM_PLUGINS", tt.pluginsDir)
 
-	for i := range 2 {
-		if _, err := helm.DecryptSecret(HelmContext{}, "secret.hcl"); err == nil {
-			t.Errorf("call %d: expected an error parsing the decrypted secret, got nil", i+1)
-		}
-	}
-	if len(written) != 0 {
-		t.Errorf("expected no decrypted file to be written, got %d: %q", len(written), written)
+			logger := NewLogger(io.Discard, "debug")
+			runner := &mockRunner{
+				versionOutput: []byte(tt.version),
+				output:        tt.output,
+				err:           tt.err,
+			}
+			helm, err := New("helm", HelmExecOptions{}, logger, "config", "dev", runner)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var written [][]byte
+			helm.writeTempFile = func(content []byte) (string, error) {
+				written = append(written, content)
+				return "path/to/temp/file", nil
+			}
+
+			_, firstErr := helm.DecryptSecret(HelmContext{}, tt.secret)
+			if firstErr == nil || !strings.Contains(firstErr.Error(), tt.wantErr) {
+				t.Fatalf("first call: expected an error containing %q, got %v", tt.wantErr, firstErr)
+			}
+
+			calls := runner.calls
+			_, secondErr := helm.DecryptSecret(HelmContext{}, tt.secret)
+			if runner.calls != calls {
+				t.Errorf("second call: expected the error to be served from the cache, but helm ran again")
+			}
+			if secondErr == nil || secondErr.Error() != firstErr.Error() {
+				t.Errorf("second call: expected the cached error %q, got %v", firstErr, secondErr)
+			}
+			if len(written) != 0 {
+				t.Errorf("expected no decrypted file to be written, got %d: %q", len(written), written)
+			}
+		})
 	}
 }
 
