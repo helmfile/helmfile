@@ -937,6 +937,37 @@ Decrypted %s/secretName.yaml.gotmpl into %s
 	}
 }
 
+// A failure to parse the output of helm-secrets < 4 for an .hcl secret must be
+// returned for every call, not only for the first one that found the file
+// missing from the cache.
+func Test_DecryptSecretHCLParseErrorIsCached(t *testing.T) {
+	t.Setenv("HELM_PLUGINS", "../../test/plugins/secrets/3.15.0")
+
+	logger := NewLogger(io.Discard, "debug")
+	runner := &mockRunner{
+		versionOutput: []byte("v3.20.0"),
+		output:        []byte("- not a map"),
+	}
+	helm, err := New("helm", HelmExecOptions{}, logger, "config", "dev", runner)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var written [][]byte
+	helm.writeTempFile = func(content []byte) (string, error) {
+		written = append(written, content)
+		return "path/to/temp/file", nil
+	}
+
+	for i := range 2 {
+		if _, err := helm.DecryptSecret(HelmContext{}, "secret.hcl"); err == nil {
+			t.Errorf("call %d: expected an error parsing the decrypted secret, got nil", i+1)
+		}
+	}
+	if len(written) != 0 {
+		t.Errorf("expected no decrypted file to be written, got %d: %q", len(written), written)
+	}
+}
+
 func Test_DiffRelease(t *testing.T) {
 	var buffer bytes.Buffer
 	logger := NewLogger(&buffer, "debug")

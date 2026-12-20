@@ -907,8 +907,12 @@ func (helm *execer) DecryptSecret(context HelmContext, name string, flags ...str
 			var data helmSecretDataV3
 			err := yaml.Unmarshal(secretBytes, &data)
 			if err != nil {
-				return "", fmt.Errorf("Could not unmarshall helm secret plugin V3 decrypted file to a yaml string\n"+
+				// Cache the error like the other failures above, so that a
+				// later call for the same file does not find an empty
+				// decrypted secret in the cache and use it.
+				secret.err = fmt.Errorf("Could not unmarshall helm secret plugin V3 decrypted file to a yaml string\n"+
 					"You may consider upgrading your helm secrets plugin to >4.0.\n %s", err.Error())
+				return "", secret.err
 			}
 			secretBytes = []byte(data.Data)
 		}
