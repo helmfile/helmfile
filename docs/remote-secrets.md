@@ -57,6 +57,19 @@ service:
 ```
 
 
+## Authentication
+
+helmfile does not authenticate against the remote secret storage itself: this is left to vals, where each backend reads its own credentials, mostly from environment variables. See the [supported backends](https://github.com/helmfile/vals#supported-backends) of vals for the details of each of them.
+
+With Vault, for instance, the address of the server is read from `VAULT_ADDR`, and the token of the default `token` auth method is looked up in this order:
+
+1. the `VAULT_TOKEN` environment variable
+2. the file named by the `VAULT_TOKEN_FILE` environment variable
+3. the [token helper](https://developer.hashicorp.com/vault/docs/commands/token-helper) declared in the Vault CLI config file (`~/.vault`, or the file named by `VAULT_CONFIG_PATH`), if any
+4. the `~/.vault-token` file
+
+So after a `vault login`, `ref+vault://` references are resolved without exporting anything else, including when a token helper stores the token somewhere else than `~/.vault-token`.
+
 ## Secrets in diff output
 
 `secretref+` references in release values (values files, inline values, and
