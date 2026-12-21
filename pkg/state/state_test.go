@@ -8357,37 +8357,73 @@ func writeValuesOutput(t *testing.T, st *HelmState, opts WriteValuesOpts, got an
 // TestHelmState_UnittestReleases_InvalidPathSkipsRelease verifies that a
 // release whose unitTests list a path outside the chart directory is reported
 // and not unit-tested, rather than run with the paths that preceded the
-// invalid one, or with none at all.
+// invalid one, or with none at all. With --fail-fast, the invalid release
+// also stops the run before any later release is touched.
 func TestHelmState_UnittestReleases_InvalidPathSkipsRelease(t *testing.T) {
+	bad := func(unitTests ...string) ReleaseSpec {
+		return ReleaseSpec{Name: "bad", Chart: "test/chart", UnitTests: unitTests}
+	}
+	good := ReleaseSpec{Name: "good", Chart: "test/chart", UnitTests: []string{"tests/good"}}
+	wantGood := []exectest.Release{
+		{Name: "good", Flags: []string{"--file", "tests/good/*_test.yaml"}},
+	}
+
 	tests := []struct {
-		name      string
-		unitTests []string
+		name       string
+		releases   []ReleaseSpec
+		failFast   bool
+		wantErrs   int
+		wantTested []exectest.Release
 	}{
-		{name: "invalid path only", unitTests: []string{"../tests"}},
-		{name: "invalid path after a valid one", unitTests: []string{"tests/a", "/abs/tests"}},
+		{
+			name:       "invalid path only",
+			releases:   []ReleaseSpec{bad("../tests"), good},
+			wantErrs:   1,
+			wantTested: wantGood,
+		},
+		{
+			name:       "parent directory",
+			releases:   []ReleaseSpec{bad(".."), good},
+			wantErrs:   1,
+			wantTested: wantGood,
+		},
+		{
+			name:       "invalid path after a valid one",
+			releases:   []ReleaseSpec{bad("tests/a", "/abs/tests"), good},
+			wantErrs:   1,
+			wantTested: wantGood,
+		},
+		{
+			// "missing-values" fails while building its flags, so it is only
+			// reported if the loop carries on past "bad" instead of stopping there.
+			name: "fail-fast stops at the invalid release",
+			releases: []ReleaseSpec{
+				bad("../tests"),
+				{Name: "missing-values", Chart: "test/chart", UnitTests: []string{"tests/x"}, Values: []any{"no-such-values.yaml"}},
+				good,
+			},
+			failFast: true,
+			wantErrs: 1,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &HelmState{
-				basePath: "./",
-				Releases: []ReleaseSpec{
-					{Name: "bad", Chart: "test/chart", UnitTests: tt.unitTests},
-					{Name: "good", Chart: "test/chart", UnitTests: []string{"tests/good"}},
-				},
+				basePath:       "./",
+				Releases:       tt.releases,
 				Env:            environment.Environment{Name: "default"},
 				RenderedValues: map[string]any{},
 				valsRuntime:    valsRuntime,
 				logger:         logger,
+				fs:             filesystem.DefaultFileSystem(),
 			}
 			helm := &exectest.Helm{Version: semver.MustParse("3.18.6")}
 
-			errs := state.UnittestReleases(helm, nil, nil, 1)
+			errs := state.UnittestReleases(helm, nil, nil, 1, &UnittestOpts{FailFast: tt.failFast})
 
-			require.Len(t, errs, 1)
-			assert.Contains(t, errs[0].Error(), `release "bad": unitTests path`)
-			assert.Equal(t, []exectest.Release{
-				{Name: "good", Flags: []string{"--file", "tests/good/*_test.yaml"}},
-			}, helm.Unittested)
+			require.Len(t, errs, tt.wantErrs)
+			assert.ErrorContains(t, errs[0], `release "bad": unitTests path`)
+			assert.Equal(t, tt.wantTested, helm.Unittested)
 		})
 	}
 }
