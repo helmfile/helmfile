@@ -20,7 +20,7 @@ require (
 	github.com/hashicorp/go-getter/v2 v2.2.6
 	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/helmfile/chartify v0.32.0
-	github.com/helmfile/vals v0.53.0
+	github.com/helmfile/vals v0.54.0
 	github.com/mattn/go-runewidth v0.0.33
 	github.com/otiai10/copy v1.14.1
 	github.com/pkg/errors v0.9.1
@@ -52,7 +52,7 @@ require (
 	helm.sh/helm/v3 v3.22.2
 	helm.sh/helm/v4 v4.3.3
 	k8s.io/api v0.37.2
-	k8s.io/apimachinery v0.37.2
+	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.2
 )
 
@@ -143,7 +143,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.19 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.18 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/kms v1.62.6 // indirect
+	github.com/aws/aws-sdk-go-v2/service/kms v1.64.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.51.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.16.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.76.0 // indirect
@@ -265,7 +265,7 @@ require (
 	github.com/huaweicloud/huaweicloud-sdk-go-v3 v0.1.207 // indirect
 	github.com/ianlancetaylor/demangle v0.0.0-20251118225945-96ee0021ea0f // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/infisical/go-sdk v0.9.1 // indirect
+	github.com/infisical/go-sdk v0.9.2 // indirect
 	github.com/itchyny/gojq v0.12.19 // indirect
 	github.com/itchyny/timefmt-go v0.1.8 // indirect
 	github.com/jmoiron/sqlx v1.4.0 // indirect
@@ -296,6 +296,7 @@ require (
 	github.com/monochromegane/go-gitignore v0.0.0-20200626010858-205db1a8cc00 // indirect
 	github.com/muesli/termenv v0.15.1 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
+	github.com/natefinch/atomic v1.0.1 // indirect
 	github.com/oapi-codegen/runtime v1.7.0 // indirect
 	github.com/oklog/ulid/v2 v2.1.2 // indirect
 	github.com/openbao/openbao/api/v2 v2.7.1 // indirect
@@ -345,8 +346,8 @@ require (
 	github.com/xeipuuv/gojsonschema v1.2.0 // indirect
 	github.com/xlab/treeprint v1.2.0 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
-	github.com/yandex-cloud/go-genproto v0.147.0 // indirect
-	github.com/yandex-cloud/go-sdk/services/lockbox v0.0.115 // indirect
+	github.com/yandex-cloud/go-genproto v0.148.0 // indirect
+	github.com/yandex-cloud/go-sdk/services/lockbox v0.0.116 // indirect
 	github.com/yandex-cloud/go-sdk/v2 v2.194.0 // indirect
 	github.com/youmark/pkcs8 v0.0.0-20240726163527-a2c0da244d78 // indirect
 	github.com/zalando/go-keyring v0.2.8 // indirect
