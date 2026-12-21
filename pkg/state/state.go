@@ -3669,8 +3669,12 @@ func (st *HelmState) ReleaseStatuses(helm helmexec.Interface, workerLimit int) [
 	})
 }
 
-// DeleteReleases wrapper for executing helm delete on the releases
-func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm helmexec.Interface, concurrency int, purge bool, cascade string) []error {
+// DeleteReleases wrapper for executing helm delete on the releases.
+// deleteWait and deleteTimeout come from the --deleteWait and --deleteTimeout
+// flags: deleteWait enables "helm uninstall --wait" for every release, and a
+// deleteTimeout greater than zero overrides the deleteTimeout of the release
+// and of helmDefaults.
+func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm helmexec.Interface, concurrency int, purge bool, cascade string, deleteWait bool, deleteTimeout int) []error {
 	// m guards affectedReleases, which is mutated by concurrent workers.
 	m := new(sync.Mutex)
 
@@ -3680,6 +3684,12 @@ func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm hel
 		flags := make([]string, 0)
 		flags = st.appendConnectionFlags(flags, &release)
 		flags = st.appendCascadeFlags(flags, helm, &release, cascade)
+		if deleteWait {
+			release.DeleteWait = &deleteWait
+		}
+		if deleteTimeout > 0 {
+			release.DeleteTimeout = &deleteTimeout
+		}
 		flags = st.appendDeleteWaitFlags(flags, &release)
 		if release.Namespace != "" {
 			flags = append(flags, "--namespace", release.Namespace)
