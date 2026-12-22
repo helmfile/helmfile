@@ -3217,7 +3217,7 @@ func GetArgs(args string, state *state.HelmState) []string {
 	if len(state.HelmDefaults.Args) > 0 {
 		stateArgs = argparser.CollectArgs(strings.Join(state.HelmDefaults.Args, " "))
 	}
-	state.HelmDefaults.Args = append(baseArgs, stateArgs...)
-
-	return state.HelmDefaults.Args
+	// state is left as is: writing the result back would make the next call split
+	// it again, without the quotes that keep a value with spaces together.
+	return append(baseArgs, stateArgs...)
 }

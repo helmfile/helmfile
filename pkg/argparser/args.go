@@ -47,8 +47,41 @@ func newArgMap() *argMap {
 	return &argMap{m: map[string][]*keyVal{}}
 }
 
+// splitArgs splits args on spaces, keeping a quoted value that contains spaces
+// in one piece and without its quotes. A quote counts only when it starts a word
+// or follows "=" and its closing quote ends the word. Any other quote, and every
+// backslash, is left as is.
+func splitArgs(args string) []string {
+	var tokens []string
+	var token strings.Builder
+	for i := 0; i < len(args); i++ {
+		c := args[i]
+		if c == ' ' {
+			tokens = append(tokens, token.String())
+			token.Reset()
+			continue
+		}
+		if (c == '"' || c == '\'') && (i == 0 || args[i-1] == ' ' || args[i-1] == '=') {
+			if length := strings.IndexByte(args[i+1:], c); length >= 0 {
+				end := i + length + 2 // first byte after the closing quote
+				if end == len(args) || args[end] == ' ' {
+					if value := args[i+1 : end-1]; strings.Contains(value, " ") {
+						token.WriteString(value)
+					} else {
+						token.WriteString(args[i:end])
+					}
+					i = end - 1
+					continue
+				}
+			}
+		}
+		token.WriteByte(c)
+	}
+	return append(tokens, token.String())
+}
+
 func analyzeArgs(am *argMap, args string) {
-	argsVals := removeEmptyArgs(strings.Split(args, " "))
+	argsVals := removeEmptyArgs(splitArgs(args))
 	for index, arg := range argsVals {
 		if len(arg) == 0 {
 			continue

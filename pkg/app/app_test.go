@@ -5162,6 +5162,16 @@ func location() string {
 	return fmt.Sprintf("%s:%d", filepath.Base(fn), line)
 }
 
+func TestGetArgsQuotedValueOnRepeatedCalls(t *testing.T) {
+	st := &state.HelmState{}
+	st.HelmDefaults.Args = []string{`--description "my release notes"`}
+	expected := []string{"--kube-context", "my context", "--description", "my release notes"}
+
+	for i := 0; i < 2; i++ {
+		require.Equal(t, expected, GetArgs(`--kube-context "my context"`, st))
+	}
+}
+
 func TestGetArgs(t *testing.T) {
 	tests := []struct {
 		args        string

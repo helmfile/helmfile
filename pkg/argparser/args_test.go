@@ -181,6 +181,46 @@ func TestCollectArgs(t *testing.T) {
 			args:     "--set a=1 --set b=2",
 			expected: []string{"--set", "a=1", "--set", "b=2"},
 		},
+		{
+			name:     "double-quoted value with spaces",
+			args:     `--description "my release notes" --wait`,
+			expected: []string{"--description", "my release notes", "--wait"},
+		},
+		{
+			name:     "single-quoted value with spaces",
+			args:     `--set 'msg=hello big world'`,
+			expected: []string{"--set", "msg=hello big world"},
+		},
+		{
+			name:     "quoted value with spaces after equals",
+			args:     `--description="my release notes"`,
+			expected: []string{"--description=my release notes"},
+		},
+		{
+			name:     "quoted value with spaces after a key",
+			args:     `--set msg="hello big world"`,
+			expected: []string{"--set", "msg=hello big world"},
+		},
+		{
+			name:     "quotes inside a quoted value are kept",
+			args:     `--set-json 'a={"b":"c d"}'`,
+			expected: []string{"--set-json", `a={"b":"c d"}`},
+		},
+		{
+			name:     "quotes without spaces are kept",
+			args:     `--set a="b" --set-json c={"d":"e"}`,
+			expected: []string{"--set", `a="b"`, "--set-json", `c={"d":"e"}`},
+		},
+		{
+			name:     "unterminated quote is kept",
+			args:     `--description "my --wait`,
+			expected: []string{"--description", `"my`, "--wait"},
+		},
+		{
+			name:     "backslashes are kept",
+			args:     `--suppress-output-line-regex 'version: \d+\.\d+'`,
+			expected: []string{"--suppress-output-line-regex", `version: \d+\.\d+`},
+		},
 	}
 
 	for _, test := range tests {

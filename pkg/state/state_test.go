@@ -6463,6 +6463,11 @@ func Test_appendExtraSyncFlags(t *testing.T) {
 			},
 			expected: []string{"--description=", "--wait"},
 		},
+		{
+			name:          "Quoted value with spaces from helmDefaults.syncArgs",
+			inputDefaults: []string{`--description "my release notes"`, "--wait"},
+			expected:      []string{"--description", "my release notes", "--wait"},
+		},
 	}
 
 	for _, test := range tests {
