@@ -4460,6 +4460,10 @@ func TestHelmState_Delete(t *testing.T) {
 		// --deleteTimeout flags of helmfile destroy.
 		cliDeleteWait    bool
 		cliDeleteTimeout int
+		// releaseDeleteWait and releaseDeleteTimeout are the deleteWait and
+		// deleteTimeout of the release.
+		releaseDeleteWait    *bool
+		releaseDeleteTimeout *int
 	}{
 		{
 			name:          "--deleteWait flag",
@@ -4491,6 +4495,31 @@ func TestHelmState_Delete(t *testing.T) {
 			desired:          new(true),
 			installed:        true,
 			deleted:          []exectest.Release{{Name: "releaseA", Flags: []string{}}},
+		},
+		{
+			name:              "--deleteWait flag overrides releases[].deleteWait",
+			releaseDeleteWait: new(false),
+			cliDeleteWait:     true,
+			desired:           new(true),
+			installed:         true,
+			deleted:           []exectest.Release{{Name: "releaseA", Flags: []string{"--wait"}}},
+		},
+		{
+			name:                 "--deleteTimeout flag overrides releases[].deleteTimeout",
+			releaseDeleteTimeout: new(800),
+			cliDeleteWait:        true,
+			cliDeleteTimeout:     600,
+			desired:              new(true),
+			installed:            true,
+			deleted:              []exectest.Release{{Name: "releaseA", Flags: []string{"--wait", "--timeout", "600s"}}},
+		},
+		{
+			name:                 "--deleteTimeout flag unset keeps releases[].deleteTimeout",
+			releaseDeleteWait:    new(true),
+			releaseDeleteTimeout: new(800),
+			desired:              new(true),
+			installed:            true,
+			deleted:              []exectest.Release{{Name: "releaseA", Flags: []string{"--wait", "--timeout", "800s"}}},
 		},
 		{
 			name:       "delete wait enabled",
@@ -4630,10 +4659,12 @@ func TestHelmState_Delete(t *testing.T) {
 				name = "releaseA-error"
 			}
 			release := ReleaseSpec{
-				Name:        name,
-				Installed:   tt.desired,
-				Namespace:   tt.namespace,
-				KubeContext: tt.kubeContext,
+				Name:          name,
+				Installed:     tt.desired,
+				Namespace:     tt.namespace,
+				KubeContext:   tt.kubeContext,
+				DeleteWait:    tt.releaseDeleteWait,
+				DeleteTimeout: tt.releaseDeleteTimeout,
 			}
 			releases := []ReleaseSpec{
 				release,

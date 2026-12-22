@@ -675,8 +675,8 @@ The CLI `--template-args` flag overrides `helmDefaults.templateArgs` on a per-in
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--skip-charts` | false | Don't prepare charts when destroying releases |
-| `--deleteWait` | false | Override helmDefaults.wait, sets `helm uninstall --wait` |
-| `--deleteTimeout` | 0 | Time in seconds to wait for `helm uninstall --wait`, overriding `deleteTimeout` in the helmfile. 0 keeps the helmfile setting, or helm's default of 300 |
+| `--deleteWait` | false | Set `helm uninstall --wait` for every release, overriding `helmDefaults.deleteWait` and `releases[].deleteWait` |
+| `--deleteTimeout` | 0 | Time in seconds to wait for `helm uninstall --wait`, overriding `helmDefaults.deleteTimeout` and `releases[].deleteTimeout`. 0 keeps the helmfile setting, or helm's default of 300 |
 | `--cascade` | background | Pass cascade to helm exec |
 | `--concurrency` | 0 | Maximum number of concurrent helm processes to run, 0 is unlimited |
 

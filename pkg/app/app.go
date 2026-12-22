@@ -755,8 +755,6 @@ func (a *App) Destroy(c DestroyConfigProvider) error {
 				SkipDeps:            c.SkipDeps(),
 				Concurrency:         c.Concurrency(),
 				HelmOCIPlainHTTP:    a.HelmOCIPlainHTTP,
-				DeleteWait:          c.DeleteWait(),
-				DeleteTimeout:       c.DeleteTimeout(),
 			}, func() []error {
 				ok, errs = a.delete(run, true, c)
 				return errs
