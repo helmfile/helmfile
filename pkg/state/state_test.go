@@ -4173,6 +4173,25 @@ func TestHelmState_TestReleasesNoCleanUp(t *testing.T) {
 			want: []exectest.Release{{Name: "releaseB", Flags: []string{"--timeout", "1s"}}},
 		},
 		{
+			// helm test takes no chart, so it has none of the chart download flags
+			name: "plainHttp and insecureSkipTLSVerify are not passed",
+			releases: []ReleaseSpec{
+				{
+					Name:      "releaseC",
+					PlainHttp: true,
+				},
+				{
+					Name:                  "releaseD",
+					InsecureSkipTLSVerify: true,
+				},
+			},
+			helm: &exectest.Helm{},
+			want: []exectest.Release{
+				{Name: "releaseC", Flags: []string{"--timeout", "1s"}},
+				{Name: "releaseD", Flags: []string{"--timeout", "1s"}},
+			},
+		},
+		{
 			name: "happy path",
 			releases: []ReleaseSpec{
 				{
