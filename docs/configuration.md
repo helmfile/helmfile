@@ -94,6 +94,8 @@ helmDefaults:
   cleanupOnFail: false               #dedicated default key for helm flag --cleanup-on-fail
   # additional and global args passed to helm (default "")
   # a flag written as --flag= keeps its explicit empty value while a bare --flag is passed through unchanged
+  # a value with spaces is kept together whether the flag is one entry ("--description \"my release notes\"")
+  # or the value is its own entry ("--description", "my release notes"); the same holds for diffArgs and syncArgs
   args:
     - "--set k=v"
   diffArgs:

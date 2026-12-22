@@ -6371,6 +6371,18 @@ func Test_appendExtraDiffFlags(t *testing.T) {
 			expected:      []string{"aaaaa", "-d=ddd", "--eeee"},
 		},
 		{
+			name:          "Quoted value with spaces from helmDefaults.diffArgs",
+			inputFlags:    []string{"aaaaa"},
+			inputDefaults: []string{`--description "my release notes"`, "--wait"},
+			expected:      []string{"aaaaa", "--description", "my release notes", "--wait"},
+		},
+		{
+			name:          "Value with spaces written as its own helmDefaults.diffArgs entry",
+			inputFlags:    []string{"aaaaa"},
+			inputDefaults: []string{"--description", "my release notes", "--wait"},
+			expected:      []string{"aaaaa", "--description", "my release notes", "--wait"},
+		},
+		{
 			name:       "TemplateArgs are appended after DiffArgs (issue #1833 lookup support)",
 			inputFlags: []string{"aaaaa"},
 			inputOpts: &DiffOpts{
@@ -6386,6 +6398,12 @@ func Test_appendExtraDiffFlags(t *testing.T) {
 				TemplateArgs: "--dry-run=server --enable-dns",
 			},
 			expected: []string{"aaaaa", "--dry-run=server", "--enable-dns"},
+		},
+		{
+			name:          "Value with spaces as the last helmDefaults.diffArgs entry",
+			inputFlags:    []string{"aaaaa"},
+			inputDefaults: []string{"--description", "my release notes"},
+			expected:      []string{"aaaaa", "--description", "my release notes"},
 		},
 		{
 			name:       "Empty TemplateArgs are not appended",
@@ -6462,6 +6480,16 @@ func Test_appendExtraSyncFlags(t *testing.T) {
 				SyncArgs: "--description= --wait",
 			},
 			expected: []string{"--description=", "--wait"},
+		},
+		{
+			name:          "Quoted value with spaces from helmDefaults.syncArgs",
+			inputDefaults: []string{`--description "my release notes"`, "--wait"},
+			expected:      []string{"--description", "my release notes", "--wait"},
+		},
+		{
+			name:          "Value with spaces written as its own helmDefaults.syncArgs entry",
+			inputDefaults: []string{"--description", "my release notes", "--wait"},
+			expected:      []string{"--description", "my release notes", "--wait"},
 		},
 	}
 

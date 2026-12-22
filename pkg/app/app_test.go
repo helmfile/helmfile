@@ -5169,6 +5169,11 @@ func TestGetArgs(t *testing.T) {
 		defaultArgs []string
 	}{
 		{
+			args:        `--description "my release notes"`,
+			defaultArgs: []string{"--description", "my release notes", "--wait"},
+			expected:    "--description my release notes --description my release notes --wait",
+		},
+		{
 			args:        "-f a.yaml -f b.yaml -i --set app1.bootstrap=true --set app2.bootstrap=false",
 			defaultArgs: []string{"--recreate-pods", "--force"},
 			expected:    "-f a.yaml -f b.yaml -i --set app1.bootstrap=true --set app2.bootstrap=false --recreate-pods --force",
@@ -5197,6 +5202,20 @@ func TestGetArgs(t *testing.T) {
 
 		require.Equalf(t, test.expected, strings.Join(receivedArgs, " "), "expected args %s, received args %s", test.expected, strings.Join(receivedArgs, " "))
 	}
+}
+
+// TestGetArgsQuotedValueOnRepeatedCalls verifies that a value with spaces from
+// helmDefaults.args survives GetArgs being called more than once on the same
+// state, i.e. that the collected args are not written back into the state.
+func TestGetArgsQuotedValueOnRepeatedCalls(t *testing.T) {
+	st := &state.HelmState{}
+	st.HelmDefaults.Args = []string{`--description "my release notes"`}
+	expected := []string{"--kube-context", "my context", "--description", "my release notes"}
+
+	for range 2 {
+		require.Equal(t, expected, GetArgs(`--kube-context "my context"`, st))
+	}
+	require.Equal(t, []string{`--description "my release notes"`}, st.HelmDefaults.Args)
 }
 
 func TestRenderYamlEnvVar(t *testing.T) {
