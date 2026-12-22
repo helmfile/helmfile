@@ -3056,6 +3056,13 @@ func (st *HelmState) UnittestReleases(helm helmexec.Interface, additionalValues 
 	}
 
 	for i := range st.Releases {
+		// With --fail-fast, stop before starting the next release once any error
+		// has been reported, whether it came from helm unittest itself or from
+		// the per-release validation below.
+		if opts.FailFast && len(errs) > 0 {
+			break
+		}
+
 		release := st.Releases[i]
 
 		if !release.Desired() {
@@ -3148,18 +3155,18 @@ func (st *HelmState) UnittestReleases(helm helmexec.Interface, additionalValues 
 			flags = append(flags, "--file", testPath)
 		}
 
-		if len(errs) == 0 || !opts.FailFast {
-			if err := helm.Unittest(release.Name, release.ChartPathOrName(), flags...); err != nil {
-				errs = append(errs, err)
-			}
+		// A rejected path leaves the --file flags incomplete, so the release must
+		// not be unit-tested at all (and gets no cleanup event for that reason).
+		if releaseErr {
+			continue
+		}
+
+		if err := helm.Unittest(release.Name, release.ChartPathOrName(), flags...); err != nil {
+			errs = append(errs, err)
 		}
 
 		if _, err := st.TriggerCleanupEvent(&release, "unittest"); err != nil {
 			st.logger.Warnf("warn: %v\n", err)
-		}
-
-		if opts.FailFast && len(errs) > 0 {
-			break
 		}
 	}
 
