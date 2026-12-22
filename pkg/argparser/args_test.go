@@ -131,11 +131,87 @@ func TestAnalyzeArgs(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		analyzeArgs(ap, test.arg)
+		analyzeArgs(ap, removeEmptyArgs(splitArgs(test.arg)))
 		require.Containsf(t, ap.flags, test.flag, "expected flag %s to be set", test.flag)
 		require.Containsf(t, ap.m, test.flag, "expected m %s to be set", test.flag)
 		kv := &keyVal{key: test.flag, val: test.val, hasEquals: test.hasEquals}
 		require.Containsf(t, ap.m[test.flag], kv, "expected %v in m[%s]", kv, test.flag)
+	}
+}
+
+// TestSplitArgs tests the splitArgs function
+func TestSplitArgs(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     string
+		expected []string
+	}{
+		{
+			name:     "words are split on spaces",
+			args:     "--set a=1 --set b=2",
+			expected: []string{"--set", "a=1", "--set", "b=2"},
+		},
+		{
+			name:     "empty args",
+			args:     "",
+			expected: []string{""},
+		},
+		{
+			name:     "double-quoted value with spaces",
+			args:     `--description "my release notes" --wait`,
+			expected: []string{"--description", "my release notes", "--wait"},
+		},
+		{
+			name:     "single-quoted value with spaces holding the other quote kind",
+			args:     `--description 'say "hi there" now'`,
+			expected: []string{"--description", `say "hi there" now`},
+		},
+		{
+			name:     "quoted value with spaces after equals",
+			args:     `--description="my release notes"`,
+			expected: []string{"--description=my release notes"},
+		},
+		{
+			name:     "quoted value with spaces after a key",
+			args:     `--set msg="hello big world"`,
+			expected: []string{"--set", "msg=hello big world"},
+		},
+		{
+			name:     "quotes inside a quoted value are kept",
+			args:     `--set-json 'a={"b":"c d"}'`,
+			expected: []string{"--set-json", `a={"b":"c d"}`},
+		},
+		{
+			name:     "quotes without spaces are kept",
+			args:     `--set a="b" --description "my" --set-json c={"d":"e"}`,
+			expected: []string{"--set", `a="b"`, "--description", `"my"`, "--set-json", `c={"d":"e"}`},
+		},
+		{
+			name:     "unterminated quote is kept",
+			args:     `--description "my --wait`,
+			expected: []string{"--description", `"my`, "--wait"},
+		},
+		{
+			name:     "closing quote that does not end the word is kept",
+			args:     `--description "my"notes --wait`,
+			expected: []string{"--description", `"my"notes`, "--wait"},
+		},
+		{
+			name:     "quote inside a word is kept",
+			args:     `--set a=b" c d" --wait`,
+			expected: []string{"--set", `a=b"`, "c", `d"`, "--wait"},
+		},
+		{
+			name:     "backslashes are kept",
+			args:     `--suppress-output-line-regex 'version: \d+\.\d+'`,
+			expected: []string{"--suppress-output-line-regex", `version: \d+\.\d+`},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.expected, splitArgs(test.args))
+		})
 	}
 }
 
@@ -226,6 +302,62 @@ func TestCollectArgs(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.expected, CollectArgs(test.args))
+		})
+	}
+}
+
+// TestCollectArgsList tests the CollectArgsList function
+func TestCollectArgsList(t *testing.T) {
+	tests := []struct {
+		name     string
+		argsList []string
+		expected []string
+	}{
+		{
+			name:     "several flags in one entry",
+			argsList: []string{"--set a=1 --set b=2"},
+			expected: []string{"--set", "a=1", "--set", "b=2"},
+		},
+		{
+			name:     "flag and its value in separate entries",
+			argsList: []string{"-q", "www", "-w"},
+			expected: []string{"-q", "www", "-w"},
+		},
+		{
+			name:     "value with spaces as its own entry",
+			argsList: []string{"--description", "my release notes", "--wait"},
+			expected: []string{"--description", "my release notes", "--wait"},
+		},
+		{
+			name:     "quoted value with spaces in one entry",
+			argsList: []string{`--description "my release notes"`, "--wait"},
+			expected: []string{"--description", "my release notes", "--wait"},
+		},
+		{
+			name:     "value with spaces after equals",
+			argsList: []string{"--set", `msg="hello big world"`},
+			expected: []string{"--set", "msg=hello big world"},
+		},
+		{
+			name:     "non-flag arguments are dropped",
+			argsList: []string{"-d=ddd", "non-flag", "--eeee"},
+			expected: []string{"-d=ddd", "--eeee"},
+		},
+		{
+			name:     "empty entries are skipped",
+			argsList: []string{"", "  ", "--wait"},
+			expected: []string{"--wait"},
+		},
+		{
+			name:     "no entries",
+			argsList: nil,
+			expected: nil,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.expected, CollectArgsList(test.argsList))
 		})
 	}
 }

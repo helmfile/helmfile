@@ -2085,7 +2085,7 @@ func (st *HelmState) processChartification(chartification *Chartify, release *Re
 		helmfileCommand,
 		st.getKubeContext(release),
 		opts.Validate,
-		st.effectiveTemplateArgs(opts.TemplateArgs),
+		strings.Join(st.effectiveTemplateArgs(opts.TemplateArgs), " "),
 		chartifyOpts.TemplateArgs,
 	)
 
@@ -4280,17 +4280,18 @@ func commandRequiresCluster(helmfileCommand string) bool {
 	}
 }
 
-// effectiveTemplateArgs resolves the extra template args to pass to helm rendering,
-// preferring the CLI flag over helmDefaults.templateArgs. Returns "" if neither
-// is set. Mirrors the precedence of DiffArgs (CLI wins over helmDefaults).
-func (st *HelmState) effectiveTemplateArgs(cliArgs string) string {
+// effectiveTemplateArgs resolves the extra template args to pass to helm rendering as
+// a list of args strings, so that each one is split on its own: the --template-args
+// flag as its only entry, else the helmDefaults.templateArgs entries. Returns nil
+// when neither is set. Mirrors the precedence of DiffArgs (CLI wins over helmDefaults).
+func (st *HelmState) effectiveTemplateArgs(cliArgs string) []string {
 	switch {
 	case cliArgs != "":
-		return cliArgs
+		return []string{cliArgs}
 	case st.HelmDefaults.TemplateArgs != nil:
-		return strings.Join(st.HelmDefaults.TemplateArgs, " ")
+		return st.HelmDefaults.TemplateArgs
 	}
-	return ""
+	return nil
 }
 
 // buildChartifyTemplateArgs builds the TemplateArgs string passed to chartify's
@@ -4368,14 +4369,14 @@ func (st *HelmState) appendConnectionFlags(flags []string, release *ReleaseSpec)
 
 // appendExtraDiffFlags appends extra diff flags to the given flags slice based on the provided options.
 // If opt is not nil and opt.DiffArgs is not empty, it collects the arguments from opt.DiffArgs and appends them to flags.
-// If st.HelmDefaults.DiffArgs is not nil, it joins the arguments with a space and appends them to flags.
+// If st.HelmDefaults.DiffArgs is not nil, it collects the arguments from each of its entries and appends them to flags.
 // The updated flags slice is returned.
 func (st *HelmState) appendExtraDiffFlags(flags []string, opt *DiffOpts) []string {
 	switch {
 	case opt != nil && opt.DiffArgs != "":
 		flags = append(flags, argparser.CollectArgs(opt.DiffArgs)...)
 	case st.HelmDefaults.DiffArgs != nil:
-		flags = append(flags, argparser.CollectArgs(strings.Join(st.HelmDefaults.DiffArgs, " "))...)
+		flags = append(flags, argparser.CollectArgsList(st.HelmDefaults.DiffArgs)...)
 	}
 	// Append user-provided template args (e.g. --dry-run=server from --template-args
 	// or helmDefaults.templateArgs) so that helm lookup() also resolves during the
@@ -4384,22 +4385,19 @@ func (st *HelmState) appendExtraDiffFlags(flags []string, opt *DiffOpts) []strin
 	if opt != nil {
 		cliTemplateArgs = opt.TemplateArgs
 	}
-	if targs := st.effectiveTemplateArgs(cliTemplateArgs); targs != "" {
-		flags = append(flags, argparser.CollectArgs(targs)...)
-	}
-	return flags
+	return append(flags, argparser.CollectArgsList(st.effectiveTemplateArgs(cliTemplateArgs))...)
 }
 
 // appendExtraSyncFlags appends extra diff flags to the given flags slice based on the provided options.
 // If opt is not nil and opt.SyncArgs is not empty, it collects the arguments from opt.SyncArgs and appends them to flags.
-// If st.HelmDefaults.SyncArgs is not nil, it joins the arguments with a space and appends them to flags.
+// If st.HelmDefaults.SyncArgs is not nil, it collects the arguments from each of its entries and appends them to flags.
 // The updated flags slice is returned.
 func (st *HelmState) appendExtraSyncFlags(flags []string, opt *SyncOpts) []string {
 	switch {
 	case opt != nil && opt.SyncArgs != "":
 		flags = append(flags, argparser.CollectArgs(opt.SyncArgs)...)
 	case st.HelmDefaults.SyncArgs != nil:
-		flags = append(flags, argparser.CollectArgs(strings.Join(st.HelmDefaults.SyncArgs, " "))...)
+		flags = append(flags, argparser.CollectArgsList(st.HelmDefaults.SyncArgs)...)
 	}
 	return flags
 }
@@ -4753,9 +4751,7 @@ func (st *HelmState) flagsForTemplate(helm helmexec.Interface, release *ReleaseS
 	// Append user-provided template args (e.g. --dry-run=server from --template-args
 	// or helmDefaults.templateArgs)
 	if opt != nil {
-		if targs := st.effectiveTemplateArgs(opt.TemplateArgs); targs != "" {
-			flags = append(flags, argparser.CollectArgs(targs)...)
-		}
+		flags = append(flags, argparser.CollectArgsList(st.effectiveTemplateArgs(opt.TemplateArgs))...)
 	}
 
 	common, files, err := st.namespaceAndValuesFlags(helm, release, workerIndex, false)

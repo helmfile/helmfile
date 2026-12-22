@@ -191,24 +191,24 @@ func TestEffectiveTemplateArgs(t *testing.T) {
 		name         string
 		cliArgs      string
 		helmDefaults []string
-		want         string
+		want         []string
 	}{
 		{
 			name:         "CLI args win over helmDefaults",
 			cliArgs:      "--dry-run=server",
 			helmDefaults: []string{"--enable-dns"},
-			want:         "--dry-run=server",
+			want:         []string{"--dry-run=server"},
 		},
 		{
 			name:         "helmDefaults used when CLI empty",
 			cliArgs:      "",
 			helmDefaults: []string{"--dry-run=server", "--enable-dns"},
-			want:         "--dry-run=server --enable-dns",
+			want:         []string{"--dry-run=server", "--enable-dns"},
 		},
 		{
 			name:    "empty when neither set",
 			cliArgs: "",
-			want:    "",
+			want:    nil,
 		},
 	}
 
@@ -234,7 +234,7 @@ func TestHelmDefaultsTemplateArgsReachesChartify(t *testing.T) {
 	}
 
 	// Mirror processChartification's exact call shape.
-	resolved := st.effectiveTemplateArgs("")
+	resolved := strings.Join(st.effectiveTemplateArgs(""), " ")
 	got := st.buildChartifyTemplateArgs("template", "my-context", false, resolved, "")
 
 	// helmDefaults --dry-run=server is present

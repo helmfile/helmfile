@@ -47,10 +47,12 @@ func newArgMap() *argMap {
 	return &argMap{m: map[string][]*keyVal{}}
 }
 
-// splitArgs splits args on spaces, keeping a quoted value that contains spaces
-// in one piece and without its quotes. A quote counts only when it starts a word
-// or follows "=" and its closing quote ends the word. Any other quote, and every
-// backslash, is left as is.
+// splitArgs splits args on spaces. A value wrapped in quotes is kept in one piece:
+// a quote counts only when it starts a word ("--description "a b"") or follows "="
+// ("--description="a b"", "key="a b""), its closing quote is the next quote of the
+// same kind, and that closing quote ends the word. The quotes are dropped when the
+// value contains spaces, so that helm receives it as one argument, and kept
+// otherwise. Any other quote, and every backslash, is left as is.
 func splitArgs(args string) []string {
 	var tokens []string
 	var token strings.Builder
@@ -61,18 +63,11 @@ func splitArgs(args string) []string {
 			token.Reset()
 			continue
 		}
-		if (c == '"' || c == '\'') && (i == 0 || args[i-1] == ' ' || args[i-1] == '=') {
-			if length := strings.IndexByte(args[i+1:], c); length >= 0 {
-				end := i + length + 2 // first byte after the closing quote
-				if end == len(args) || args[end] == ' ' {
-					if value := args[i+1 : end-1]; strings.Contains(value, " ") {
-						token.WriteString(value)
-					} else {
-						token.WriteString(args[i:end])
-					}
-					i = end - 1
-					continue
-				}
+		if c == '"' || c == '\'' {
+			if value, end, ok := quotedValue(args, i, token.Len() == 0); ok {
+				token.WriteString(value)
+				i = end - 1
+				continue
 			}
 		}
 		token.WriteByte(c)
@@ -80,43 +75,74 @@ func splitArgs(args string) []string {
 	return append(tokens, token.String())
 }
 
-func analyzeArgs(am *argMap, args string) {
-	argsVals := removeEmptyArgs(splitArgs(args))
-	for index, arg := range argsVals {
-		if len(arg) == 0 {
+// quotedValue returns the value wrapped by the quote at args[i], and end, the
+// position just after its closing quote, when that quote wraps a value: it starts
+// the word or follows "=", the next quote of the same kind closes it, and that
+// closing quote ends the word. The quotes are part of the value unless the value
+// contains spaces.
+func quotedValue(args string, i int, wordStart bool) (value string, end int, ok bool) {
+	if !wordStart && args[i-1] != '=' {
+		return "", 0, false
+	}
+	closing := strings.IndexByte(args[i+1:], args[i])
+	if closing < 0 {
+		return "", 0, false
+	}
+	end = i + closing + 2
+	if end != len(args) && args[end] != ' ' {
+		return "", 0, false
+	}
+	value = args[i+1 : end-1]
+	if !strings.Contains(value, " ") {
+		value = args[i:end]
+	}
+	return value, end, true
+}
+
+// analyzeArgs records the flags among the given helm args words, and their
+// values, in am. A word that does not start with "-" is the value of the flag
+// before it; without a flag before it, the word is dropped.
+func analyzeArgs(am *argMap, args []string) {
+	for index, arg := range args {
+		if !isNewFlag(arg) {
 			continue
 		}
-		if isNewFlag(arg) {
-			argVal := strings.SplitN(arg, "=", 2)
-			if len(argVal) > 1 {
-				name := argVal[0]
-				value := argVal[1]
-				am.SetArg(name, value, true)
-			} else {
-				// check if next value is arg to flag
-				if index+1 < len(argsVals) {
-					nextVal := argsVals[index+1]
-					if isNewFlag(nextVal) {
-						am.SetArg(arg, "", false)
-					} else {
-						am.SetArg(arg, nextVal, false)
-					}
-				} else {
-					am.SetArg(arg, "", false)
-				}
-			}
+		name, value, hasEquals := strings.Cut(arg, "=")
+		if hasEquals {
+			am.SetArg(name, value, true)
+			continue
 		}
+		if index+1 < len(args) && !isNewFlag(args[index+1]) {
+			am.SetArg(arg, args[index+1], false)
+			continue
+		}
+		am.SetArg(arg, "", false)
 	}
 }
 
+// CollectArgs parses a space-separated string of helm args, such as the value of
+// the --args flag, into the flags it holds: each flag followed by its value when
+// it has one, in the order they appear.
 func CollectArgs(args string) []string {
+	return CollectArgsList([]string{args})
+}
+
+// CollectArgsList parses each of the given strings of helm args, such as the
+// entries of a helmDefaults list, into the flags they hold. Every entry is split on
+// its own, so that an entry which is a value with spaces, like the value of the
+// flag in the entry before it, stays in one piece.
+func CollectArgsList(argsList []string) []string {
+	var tokens []string
+	for _, args := range argsList {
+		tokens = append(tokens, splitArgs(args)...)
+	}
+
 	argsMap := newArgMap()
-	analyzeArgs(argsMap, args)
+	analyzeArgs(argsMap, removeEmptyArgs(tokens))
+
 	var argArr []string
 	for _, flag := range argsMap.flags {
-		val := argsMap.m[flag]
-
-		for _, obj := range val {
+		for _, obj := range argsMap.m[flag] {
 			switch {
 			case obj.hasEquals:
 				argArr = append(argArr, obj.key+"="+obj.val)

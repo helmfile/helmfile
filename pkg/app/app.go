@@ -3207,17 +3207,13 @@ func (a *App) CleanCacheDir(c CacheConfigProvider) error {
 	return nil
 }
 
+// GetArgs returns the helm args from the --args flag, followed by those from
+// helmDefaults.args: each flag followed by its value when it has one, in the order
+// they appear. The state is only read: writing the result back into
+// helmDefaults.args would make the next call split it again, without the quotes
+// that keep a value with spaces together.
 func GetArgs(args string, state *state.HelmState) []string {
-	baseArgs := []string{}
-	stateArgs := []string{}
-	if len(args) > 0 {
-		baseArgs = argparser.CollectArgs(args)
-	}
-
-	if len(state.HelmDefaults.Args) > 0 {
-		stateArgs = argparser.CollectArgs(strings.Join(state.HelmDefaults.Args, " "))
-	}
-	// state is left as is: writing the result back would make the next call split
-	// it again, without the quotes that keep a value with spaces together.
+	baseArgs := argparser.CollectArgs(args)
+	stateArgs := argparser.CollectArgsList(state.HelmDefaults.Args)
 	return append(baseArgs, stateArgs...)
 }
