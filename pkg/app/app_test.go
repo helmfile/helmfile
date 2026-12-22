@@ -5167,7 +5167,7 @@ func TestGetArgsQuotedValueOnRepeatedCalls(t *testing.T) {
 	st.HelmDefaults.Args = []string{`--description "my release notes"`}
 	expected := []string{"--kube-context", "my context", "--description", "my release notes"}
 
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		require.Equal(t, expected, GetArgs(`--kube-context "my context"`, st))
 	}
 }
