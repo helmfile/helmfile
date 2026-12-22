@@ -339,14 +339,19 @@ func TestCollectArgsList(t *testing.T) {
 			expected: []string{"--set", "msg=hello big world"},
 		},
 		{
+			name:     "value entry wrapped in quotes loses them",
+			argsList: []string{"--description", `"my notes"`, "--wait"},
+			expected: []string{"--description", "my notes", "--wait"},
+		},
+		{
 			name:     "non-flag arguments are dropped",
 			argsList: []string{"-d=ddd", "non-flag", "--eeee"},
 			expected: []string{"-d=ddd", "--eeee"},
 		},
 		{
 			name:     "empty entries are skipped",
-			argsList: []string{"", "  ", "--wait"},
-			expected: []string{"--wait"},
+			argsList: []string{"--description", "", "  ", "--wait"},
+			expected: []string{"--description", "--wait"},
 		},
 		{
 			name:     "no entries",

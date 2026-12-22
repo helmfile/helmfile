@@ -127,14 +127,14 @@ func CollectArgs(args string) []string {
 	return CollectArgsList([]string{args})
 }
 
-// CollectArgsList parses each of the given strings of helm args, such as the
-// entries of a helmDefaults list, into the flags they hold. Every entry is split on
-// its own, so that an entry which is a value with spaces, like the value of the
-// flag in the entry before it, stays in one piece.
+// CollectArgsList parses the given strings of helm args, such as the entries of a
+// helmDefaults list, into the flags they hold: each flag followed by its value when
+// it has one, in the order they appear. Every entry is split on its own, so that a
+// value with spaces written as the entry after its flag stays in one piece.
 func CollectArgsList(argsList []string) []string {
 	var tokens []string
-	for _, args := range argsList {
-		tokens = append(tokens, splitArgs(args)...)
+	for _, entry := range argsList {
+		tokens = append(tokens, splitListEntry(entry)...)
 	}
 
 	argsMap := newArgMap()
@@ -154,4 +154,23 @@ func CollectArgsList(argsList []string) []string {
 		}
 	}
 	return argArr
+}
+
+// splitListEntry splits one entry of a helmDefaults list into words. An entry that
+// starts with "-" is a string of helm args, split as the --args flag is. Any other
+// entry is the value of the flag in the entry before it: it is kept whole when it
+// contains spaces, so that they stay in the value, and split otherwise, so that
+// quotes wrapping it are dropped.
+func splitListEntry(entry string) []string {
+	if strings.HasPrefix(entry, "-") {
+		return splitArgs(entry)
+	}
+	words := splitArgs(entry)
+	switch {
+	case len(words) == 1:
+		return words
+	case strings.TrimSpace(entry) == "":
+		return nil
+	}
+	return []string{entry}
 }
