@@ -4456,7 +4456,71 @@ func TestHelmState_Delete(t *testing.T) {
 		defKubeContext string
 		deleteWait     bool
 		deleteTimeout  int
+		// cliDeleteWait and cliDeleteTimeout are the --deleteWait and
+		// --deleteTimeout flags of helmfile destroy.
+		cliDeleteWait    bool
+		cliDeleteTimeout int
+		// releaseDeleteWait and releaseDeleteTimeout are the deleteWait and
+		// deleteTimeout of the release.
+		releaseDeleteWait    *bool
+		releaseDeleteTimeout *int
 	}{
+		{
+			name:          "--deleteWait flag",
+			cliDeleteWait: true,
+			desired:       new(true),
+			installed:     true,
+			deleted:       []exectest.Release{{Name: "releaseA", Flags: []string{"--wait"}}},
+		},
+		{
+			name:             "--deleteWait and --deleteTimeout flags",
+			cliDeleteWait:    true,
+			cliDeleteTimeout: 600,
+			desired:          new(true),
+			installed:        true,
+			deleted:          []exectest.Release{{Name: "releaseA", Flags: []string{"--wait", "--timeout", "600s"}}},
+		},
+		{
+			name:             "--deleteTimeout flag overrides helmDefaults.deleteTimeout",
+			deleteWait:       true,
+			deleteTimeout:    800,
+			cliDeleteTimeout: 600,
+			desired:          new(true),
+			installed:        true,
+			deleted:          []exectest.Release{{Name: "releaseA", Flags: []string{"--wait", "--timeout", "600s"}}},
+		},
+		{
+			name:             "--deleteTimeout flag without wait",
+			cliDeleteTimeout: 600,
+			desired:          new(true),
+			installed:        true,
+			deleted:          []exectest.Release{{Name: "releaseA", Flags: []string{}}},
+		},
+		{
+			name:              "--deleteWait flag overrides releases[].deleteWait",
+			releaseDeleteWait: new(false),
+			cliDeleteWait:     true,
+			desired:           new(true),
+			installed:         true,
+			deleted:           []exectest.Release{{Name: "releaseA", Flags: []string{"--wait"}}},
+		},
+		{
+			name:                 "--deleteTimeout flag overrides releases[].deleteTimeout",
+			releaseDeleteTimeout: new(800),
+			cliDeleteWait:        true,
+			cliDeleteTimeout:     600,
+			desired:              new(true),
+			installed:            true,
+			deleted:              []exectest.Release{{Name: "releaseA", Flags: []string{"--wait", "--timeout", "600s"}}},
+		},
+		{
+			name:                 "--deleteTimeout flag unset keeps releases[].deleteTimeout",
+			releaseDeleteWait:    new(true),
+			releaseDeleteTimeout: new(800),
+			desired:              new(true),
+			installed:            true,
+			deleted:              []exectest.Release{{Name: "releaseA", Flags: []string{"--wait", "--timeout", "800s"}}},
+		},
 		{
 			name:       "delete wait enabled",
 			deleteWait: true,
@@ -4595,10 +4659,12 @@ func TestHelmState_Delete(t *testing.T) {
 				name = "releaseA-error"
 			}
 			release := ReleaseSpec{
-				Name:        name,
-				Installed:   tt.desired,
-				Namespace:   tt.namespace,
-				KubeContext: tt.kubeContext,
+				Name:          name,
+				Installed:     tt.desired,
+				Namespace:     tt.namespace,
+				KubeContext:   tt.kubeContext,
+				DeleteWait:    tt.releaseDeleteWait,
+				DeleteTimeout: tt.releaseDeleteTimeout,
 			}
 			releases := []ReleaseSpec{
 				release,
@@ -4621,7 +4687,7 @@ func TestHelmState_Delete(t *testing.T) {
 				helm.Lists[exectest.ListKey{Filter: "^" + name + "$", Flags: tt.flags}] = helmexec.HelmReleaseOutput{Chart: name, Status: "deployed"}
 			}
 			affectedReleases := AffectedReleases{}
-			errs := state.DeleteReleases(&affectedReleases, helm, 1, tt.purge, "")
+			errs := state.DeleteReleases(&affectedReleases, helm, 1, tt.purge, "", tt.cliDeleteWait, tt.cliDeleteTimeout)
 			if errs != nil {
 				if !tt.wantErr || len(affectedReleases.DeleteFailed) != 1 || affectedReleases.DeleteFailed[0].Name != release.Name {
 					t.Errorf("DeleteReleases() for %s error = %v, wantErr %v", tt.name, errs, tt.wantErr)
@@ -4663,7 +4729,7 @@ func TestHelmState_DeleteFailedReleases(t *testing.T) {
 		delete func(st *HelmState, helm helmexec.Interface, ar *AffectedReleases) []error
 	}{
 		{"destroy", func(st *HelmState, helm helmexec.Interface, ar *AffectedReleases) []error {
-			return st.DeleteReleases(ar, helm, 1, true, "")
+			return st.DeleteReleases(ar, helm, 1, true, "", false, 0)
 		}},
 		{"sync", func(st *HelmState, helm helmexec.Interface, ar *AffectedReleases) []error {
 			return st.DeleteReleasesForSync(ar, helm, 1, "")
@@ -4720,7 +4786,7 @@ func TestHelmState_DeleteFailedReleasesConcurrently(t *testing.T) {
 
 	// A concurrency above 1 deletes releases in parallel, like `helmfile
 	// destroy` does with its default, unlimited concurrency.
-	errs := state.DeleteReleases(&ar, &exectest.Helm{}, 3, true, "")
+	errs := state.DeleteReleases(&ar, &exectest.Helm{}, 3, true, "", false, 0)
 
 	require.Len(t, errs, 5)
 	assert.ElementsMatch(t, []string{"a-error", "b-error", "c-error", "d-error", "e-error"}, names(ar.DeleteFailed))
@@ -4851,7 +4917,7 @@ func TestHelmState_DeleteReleasesConcurrently(t *testing.T) {
 
 	// A concurrency above 1 deletes releases in parallel, like `helmfile
 	// destroy` does with its default, unlimited concurrency.
-	errs := state.DeleteReleases(&ar, helm, 3, true, "")
+	errs := state.DeleteReleases(&ar, helm, 3, true, "", false, 0)
 
 	require.Empty(t, errs)
 	assert.ElementsMatch(t, []string{"a", "b", "c", "d", "e"}, names(ar.Deleted))

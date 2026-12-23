@@ -115,6 +115,10 @@ func TestDestroy_2(t *testing.T) {
 				if wantDeletes[relIdx].Name != helm.Deleted[relIdx].Name {
 					t.Errorf("releases[%d].name: got %q, want %q", relIdx, helm.Deleted[relIdx].Name, wantDeletes[relIdx].Name)
 				}
+				if len(wantDeletes[relIdx].Flags) > len(helm.Deleted[relIdx].Flags) {
+					t.Errorf("releases[%d].flags: got %v, want %v", relIdx, helm.Deleted[relIdx].Flags, wantDeletes[relIdx].Flags)
+					continue
+				}
 				for flagIdx := range wantDeletes[relIdx].Flags {
 					if wantDeletes[relIdx].Flags[flagIdx] != helm.Deleted[relIdx].Flags[flagIdx] {
 						t.Errorf("releaes[%d].flags[%d]: got %v, want %v", relIdx, flagIdx, helm.Deleted[relIdx].Flags[flagIdx], wantDeletes[relIdx].Flags[flagIdx])
@@ -264,7 +268,7 @@ releases:
 			concurrency: 1,
 			upgraded:    []exectest.Release{},
 			deleted: []exectest.Release{
-				{Name: "logging", Flags: []string{}},
+				{Name: "logging", Flags: []string{"--wait", "--timeout", "300s"}},
 			},
 		})
 	})

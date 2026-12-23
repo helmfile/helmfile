@@ -1699,9 +1699,6 @@ type ChartPrepareOptions struct {
 	KubeVersion            string
 	Set                    []string
 	Values                 []string
-	// Delete wait
-	DeleteWait    bool
-	DeleteTimeout int
 	// HelmOCIPlainHTTP uses plain HTTP for OCI registries (required for local/insecure registries in Helm 4)
 	HelmOCIPlainHTTP bool
 	// TemplateArgs are extra args appended to the helm template run by chartify
@@ -3676,8 +3673,13 @@ func (st *HelmState) ReleaseStatuses(helm helmexec.Interface, workerLimit int) [
 	})
 }
 
-// DeleteReleases wrapper for executing helm delete on the releases
-func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm helmexec.Interface, concurrency int, purge bool, cascade string) []error {
+// DeleteReleases wrapper for executing helm delete on the releases.
+// deleteWait and deleteTimeout are the --deleteWait and --deleteTimeout flags.
+// deleteWait turns on "helm uninstall --wait" for every release, and a
+// deleteTimeout greater than zero overrides the deleteTimeout of the release
+// and of helmDefaults. A deleteTimeout of zero keeps the deleteTimeout of the
+// helmfile, or the default of helm when the helmfile sets none.
+func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm helmexec.Interface, concurrency int, purge bool, cascade string, deleteWait bool, deleteTimeout int) []error {
 	// m guards affectedReleases, which is mutated by concurrent workers.
 	m := new(sync.Mutex)
 
@@ -3687,6 +3689,15 @@ func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm hel
 		flags := make([]string, 0)
 		flags = st.appendConnectionFlags(flags, &release)
 		flags = st.appendCascadeFlags(flags, helm, &release, cascade)
+		// The flags override the settings of the release and of helmDefaults.
+		if deleteWait {
+			deleteWaitFlag := true
+			release.DeleteWait = &deleteWaitFlag
+		}
+		if deleteTimeout > 0 {
+			deleteTimeoutFlag := deleteTimeout
+			release.DeleteTimeout = &deleteTimeoutFlag
+		}
 		flags = st.appendDeleteWaitFlags(flags, &release)
 		if release.Namespace != "" {
 			flags = append(flags, "--namespace", release.Namespace)

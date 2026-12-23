@@ -8,9 +8,12 @@ type DestroyOptions struct {
 	SkipCharts bool
 	// Cascade '--cascade' to helmv3 delete, available values: background, foreground, or orphan, default: background
 	Cascade string
-	// Wait '--wait' if set, will wait until all the resources are destroyed before returning. It will wait for as long as --timeout
+	// DeleteWait is the --deleteWait flag: it turns on "helm uninstall --wait" for every release,
+	// overriding helmDefaults.deleteWait and releases[].deleteWait. It waits for as long as --deleteTimeout.
 	DeleteWait bool
-	// Timeout '--timeout', to wait for helm operation (default 5m0s)
+	// DeleteTimeout is the --deleteTimeout flag: the time in seconds to wait for helm uninstall --wait,
+	// overriding helmDefaults.deleteTimeout and releases[].deleteTimeout. 0 keeps the helmfile setting,
+	// or helm's default of 300.
 	DeleteTimeout int
 }
 

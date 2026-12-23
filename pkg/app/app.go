@@ -755,8 +755,6 @@ func (a *App) Destroy(c DestroyConfigProvider) error {
 				SkipDeps:            c.SkipDeps(),
 				Concurrency:         c.Concurrency(),
 				HelmOCIPlainHTTP:    a.HelmOCIPlainHTTP,
-				DeleteWait:          c.DeleteWait(),
-				DeleteTimeout:       c.DeleteTimeout(),
 			}, func() []error {
 				ok, errs = a.delete(run, true, c)
 				return errs
@@ -2388,7 +2386,7 @@ Do you really want to delete?
 
 		if len(releasesToDelete) > 0 {
 			_, deletionErrs := withDAG(st, helm, a.Logger, state.PlanOptions{SelectedReleases: toDelete, Reverse: true, SkipNeeds: true}, a.WrapWithoutSelector(func(subst *state.HelmState, helm helmexec.Interface) []error {
-				return subst.DeleteReleases(&affectedReleases, helm, c.Concurrency(), purge, c.Cascade())
+				return subst.DeleteReleases(&affectedReleases, helm, c.Concurrency(), purge, c.Cascade(), c.DeleteWait(), c.DeleteTimeout())
 			}))
 
 			if len(deletionErrs) > 0 {
