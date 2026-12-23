@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/helmfile/helmfile/pkg/envvar"
 	"github.com/helmfile/helmfile/pkg/exectest"
 	"github.com/helmfile/helmfile/pkg/filesystem"
 )
@@ -77,4 +78,55 @@ func TestForcedDownloadChart_RemovesPartialDownloadOnFetchError(t *testing.T) {
 		require.Error(t, findErr,
 			"partial download at %s was left behind and would be reused as a valid chart", leftover)
 	}
+}
+
+// partialPullHelm simulates `helm pull oci://... --untar` dying part-way
+// through the extraction, as partialFetchHelm does for `helm fetch`.
+type partialPullHelm struct {
+	*exectest.Helm
+}
+
+func (h *partialPullHelm) ChartPull(chart string, path string, flags ...string) error {
+	chartDir := filepath.Join(path, "mychart")
+	if err := os.MkdirAll(chartDir, 0755); err != nil {
+		return err
+	}
+	partial := "apiVersion: v2\nname: mychart\nversion: 1.0.0\n"
+	if err := os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte(partial), 0644); err != nil {
+		return err
+	}
+	return errors.New("pull failed")
+}
+
+// A failed pull must not leave a partially extracted OCI chart in the cache.
+//
+// OCI charts are pulled into the shared cache dir, where isSharedCachePath
+// suppresses refresh, so a leftover that contains a Chart.yaml is reused by
+// every later run instead of being pulled again.
+func TestGetOCIChart_RemovesPartialDownloadOnPullError(t *testing.T) {
+	resetChartCacheForTest()
+
+	cacheRoot := t.TempDir()
+	t.Setenv(envvar.CacheHome, cacheRoot)
+
+	st := &HelmState{
+		fs:           filesystem.DefaultFileSystem(),
+		logger:       zap.NewNop().Sugar(),
+		Repositories: []RepositorySpec{{Name: "myrepo", URL: "registry.example.com/charts", OCI: true}},
+	}
+	release := &ReleaseSpec{Name: "app", Chart: "myrepo/mychart", Version: "1.0.0"}
+
+	failing := &partialPullHelm{Helm: &exectest.Helm{Helm3: true}}
+	_, err := st.getOCIChart(release, "", failing, ChartPrepareOptions{})
+	require.Error(t, err, "a failed pull must surface as an error")
+
+	_, findErr := findChartDirectory(cacheRoot)
+	require.Error(t, findErr, "partial download was left behind in %s and would be reused as a valid chart", cacheRoot)
+
+	// The next run pulls the chart again instead of adopting the leftover.
+	healthy := &exectest.Helm{Helm3: true}
+	chartPath, err := st.getOCIChart(release, "", healthy, ChartPrepareOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, chartPath)
+	require.Equal(t, []string{"registry.example.com/charts/mychart:1.0.0"}, healthy.PulledCharts)
 }

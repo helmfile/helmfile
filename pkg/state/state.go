@@ -6691,6 +6691,14 @@ func (st *HelmState) getOCIChart(release *ReleaseSpec, tempDir string, helm helm
 	}
 
 	if err := helm.ChartPull(qualifiedChartName, chartPath, flags...); err != nil {
+		// As in forcedDownloadChart, `helm pull --untar` extracts in place, so a failed pull
+		// can leave a partially extracted chart behind. A leftover with a Chart.yaml is
+		// accepted by findChartDirectory, and the shared cache dir is never refreshed, so
+		// every later run would reuse it instead of pulling the chart again. Remove it
+		// while the exclusive lock is still held.
+		if rmErr := os.RemoveAll(chartPath); rmErr != nil {
+			st.logger.Warnf("failed to remove partial chart download at %s: %v", chartPath, rmErr)
+		}
 		lockResult.Release(st.logger)
 		return nil, err
 	}
