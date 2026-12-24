@@ -2132,6 +2132,22 @@ func appendTemplateArg(templateArgs, arg string) string {
 	return templateArgs + " " + arg
 }
 
+// resolveLocalChart is normalizeChart that also finds a local chart written
+// without "./", such as "charts/foo", which reads like "repo/chart". It is local
+// if that directory exists next to the state file and no repository "charts" is
+// declared. The working directory cannot tell, as it is another one when
+// helmfile.d holds several files.
+func (st *HelmState) resolveLocalChart(chart string) string {
+	if _, _, ok := resolveRemoteChart(chart); ok {
+		if repo, _ := st.GetRepositoryAndNameFromChartName(chart); repo == nil {
+			if dir := filepath.Join(st.basePath, chart); st.fs.DirectoryExistsAt(dir) {
+				return dir
+			}
+		}
+	}
+	return normalizeChart(st.basePath, chart)
+}
+
 // processLocalChart handles local chart processing
 func (st *HelmState) processLocalChart(normalizedChart, dir string, release *ReleaseSpec, helmfileCommand string, opts ChartPrepareOptions, isLocal bool) (string, error) {
 	chartPath := normalizedChart
@@ -2289,7 +2305,7 @@ func (st *HelmState) prepareChartForRelease(release *ReleaseSpec, helm helmexec.
 		}
 	}
 
-	isLocal := st.fs.DirectoryExistsAt(normalizeChart(st.basePath, chartName))
+	isLocal := st.fs.DirectoryExistsAt(st.resolveLocalChart(chartName))
 
 	chartification, clean, err := st.PrepareChartify(helm, release, chartPath, workerIndex)
 
@@ -2319,13 +2335,13 @@ func (st *HelmState) prepareChartForRelease(release *ReleaseSpec, helm helmexec.
 		// When using transformers with local charts like "../chart", the chartify process
 		// needs an absolute path, otherwise it tries "helm pull ../chart" which fails
 		if isLocal {
-			chartPath = normalizeChart(st.basePath, chartPath)
+			chartPath = st.resolveLocalChart(chartPath)
 		}
 		chartPath, buildDeps, err = st.processChartification(chartification, release, chartPath, opts, skipDeps, helmfileCommand)
 		if err != nil {
 			return &chartPrepareResult{err: err}
 		}
-	} else if normalizedChart := normalizeChart(st.basePath, chartPath); st.fs.DirectoryExistsAt(normalizedChart) {
+	} else if normalizedChart := st.resolveLocalChart(chartPath); st.fs.DirectoryExistsAt(normalizedChart) {
 		chartPath, err = st.processLocalChart(normalizedChart, dir, release, helmfileCommand, opts, isLocal)
 		if err != nil {
 			return &chartPrepareResult{err: err}
