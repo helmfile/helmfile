@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -555,6 +556,65 @@ func TestExec(t *testing.T) {
 	// test that the command is executed with no-zero exit code
 	_, err = ctx.Exec("bash", []any{"-c", "exit 1"}, "")
 	require.Error(t, err, "Expected error to be returned when executing command with non-zero exit code")
+}
+
+// TestExecInput tests that the optional input reaches the command, and that a
+// command that does not read all of it is judged by its own result.
+func TestExecInput(t *testing.T) {
+	ctx := &Context{basePath: "."}
+
+	// larger than a pipe buffer, so that it can not be written in one go
+	// unless the command reads it
+	input := strings.Repeat("0123456789abcdef", 64*1024)
+
+	tests := []struct {
+		name    string
+		command string
+		args    []any
+		want    string
+		wantErr string
+	}{
+		{
+			name:    "command reads all of the input",
+			command: "cat",
+			want:    input,
+		},
+		{
+			name:    "command reads a part of the input",
+			command: "head",
+			args:    []any{"-c", "4"},
+			want:    "0123",
+		},
+		{
+			name:    "command does not read the input",
+			command: "bash",
+			args:    []any{"-c", "exec 0<&-; echo ok"},
+			want:    "ok\n",
+		},
+		{
+			name:    "command fails without reading the input",
+			command: "bash",
+			args:    []any{"-c", "exec 0<&-; echo bad flag >&2; exit 3"},
+			wantErr: "bad flag",
+		},
+		{
+			name:    "command does not exist",
+			command: "helmfile-no-such-command",
+			wantErr: "executable file not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output, err := ctx.Exec(tt.command, tt.args, input)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, output)
+		})
+	}
 }
 
 // TestEnvExec tests that EnvExec returns the expected output.
