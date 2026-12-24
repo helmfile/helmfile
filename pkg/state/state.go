@@ -2134,13 +2134,14 @@ func appendTemplateArg(templateArgs, arg string) string {
 
 // resolveLocalChart is normalizeChart that also finds a local chart written
 // without "./", such as "charts/foo", which reads like "repo/chart". It is local
-// if that directory exists next to the state file and no repository "charts" is
-// declared. The working directory cannot tell, as it is another one when
-// helmfile.d holds several files.
+// if that directory next to the state file has a Chart.yaml or kustomization.yaml
+// and no repository "charts" is declared. The working directory cannot tell, as
+// it is another one when helmfile.d holds several files.
 func (st *HelmState) resolveLocalChart(chart string) string {
 	if _, _, ok := resolveRemoteChart(chart); ok {
 		if repo, _ := st.GetRepositoryAndNameFromChartName(chart); repo == nil {
-			if dir := filepath.Join(st.basePath, chart); st.fs.DirectoryExistsAt(dir) {
+			dir := filepath.Join(st.basePath, chart)
+			if st.fs.FileExistsAt(filepath.Join(dir, "Chart.yaml")) || st.fs.FileExistsAt(filepath.Join(dir, "kustomization.yaml")) {
 				return dir
 			}
 		}

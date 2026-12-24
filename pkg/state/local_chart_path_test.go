@@ -89,3 +89,19 @@ func TestLocalChartWithoutDotSlashIsChartified(t *testing.T) {
 	t.Cleanup(st.CleanupChartifyTempDirs)
 	require.Empty(t, errs)
 }
+
+// A directory that only holds values is not a chart. A kustomization is built as one.
+func TestValuesDirectoryIsNotTakenForAChart(t *testing.T) {
+	dir := t.TempDir()
+	chartDir := filepath.Join(dir, "myrepo", "app")
+	require.NoError(t, os.MkdirAll(chartDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("# defaults\n"), 0o644))
+
+	st, err := createFromYaml([]byte("releases:\n- name: app\n  chart: myrepo/app\n"),
+		filepath.Join(dir, "helmfile.yaml"), DefaultEnv, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	assert.Equal(t, "myrepo/app", st.resolveLocalChart("myrepo/app"))
+
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "kustomization.yaml"), []byte("resources: []\n"), 0o644))
+	assert.Equal(t, chartDir, st.resolveLocalChart("myrepo/app"))
+}
