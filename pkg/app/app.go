@@ -865,15 +865,21 @@ func (a *App) PrintState(c StateConfigProvider) error {
 			return false, printState()
 		}
 
+		// WithPreparedCharts returns only chart preparation and cleanup errors,
+		// so the errors of printState are kept here.
+		var errs []error
 		if err := run.WithPreparedCharts("build", state.ChartPrepareOptions{
 			SkipRepos:   true,
 			SkipDeps:    true,
 			Concurrency: 2,
-		}, printState); err != nil {
-			return false, []error{err}
+		}, func() []error {
+			errs = printState()
+			return errs
+		}); err != nil {
+			errs = append(errs, err)
 		}
 
-		return false, nil
+		return false, errs
 	}, false, false, SetFilter(true))
 }
 
