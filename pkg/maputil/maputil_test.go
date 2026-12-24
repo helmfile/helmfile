@@ -1285,3 +1285,27 @@ func TestMapUtil_NonStringKeys(t *testing.T) {
 		t.Errorf("unexpected result: expected=%v, got=%v", expected, r)
 	}
 }
+
+func TestSet_RejectsEmptyKey(t *testing.T) {
+	tests := []struct {
+		name string
+		key  string
+	}{
+		{name: "empty", key: ``},
+		{name: "lone backslash", key: `\`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := map[string]any{"keep": "me"}
+
+			err := Set(m, ParseKey(tt.key), "x", false)
+			if err == nil || err.Error() != "empty key" {
+				t.Fatalf("Set(%q) error = %v, want %q", tt.key, err, "empty key")
+			}
+			if !reflect.DeepEqual(m, map[string]any{"keep": "me"}) {
+				t.Errorf("Set(%q) modified the map: %v", tt.key, m)
+			}
+		})
+	}
+}
