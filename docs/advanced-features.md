@@ -459,7 +459,8 @@ releases:
 Please see #649 for more context around this feature.
 
 After the support for adhoc dependency to local chart (#1765),
-you can even write local file paths relative to `helmfile.yaml` in `chart`:
+you can even write local file paths relative to `helmfile.yaml` in `chart`.
+An absolute path is used as written, like every other path in a helmfile:
 
 ```yaml
 releases:
