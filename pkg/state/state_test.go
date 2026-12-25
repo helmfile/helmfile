@@ -4192,6 +4192,18 @@ func TestHelmState_TestReleasesNoCleanUp(t *testing.T) {
 			},
 		},
 		{
+			// helm test takes no chart, but it still talks to the cluster
+			name: "kubeContext is still passed",
+			releases: []ReleaseSpec{
+				{
+					Name:        "releaseE",
+					KubeContext: "ctx",
+				},
+			},
+			helm: &exectest.Helm{},
+			want: []exectest.Release{{Name: "releaseE", Flags: []string{"--timeout", "1s", "--kube-context", "ctx"}}},
+		},
+		{
 			name: "happy path",
 			releases: []ReleaseSpec{
 				{
