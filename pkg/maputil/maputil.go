@@ -247,10 +247,11 @@ func ParseKey(key string) []string {
 const MaxIndex = 65536
 
 // Set assigns value at key in m. It returns an error, leaving m unchanged,
-// when a list index in key is malformed, negative or greater than MaxIndex.
+// when key is empty or a list index in key is malformed, negative or greater
+// than MaxIndex.
 func Set(m map[string]any, key []string, value string, stringBool bool) error {
 	if len(key) == 0 {
-		panic(fmt.Errorf("bug: unexpected length of key: %d", len(key)))
+		return fmt.Errorf("empty key")
 	}
 
 	cursors := make([]arg, len(key))

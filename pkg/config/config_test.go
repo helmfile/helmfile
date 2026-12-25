@@ -123,6 +123,12 @@ func TestNewCLIConfigImplStateValuesSet(t *testing.T) {
 			set:     []string{"=hello"},
 			wantErr: `invalid assignment "=hello": expected <key>=<value>`,
 		},
+		// A lone backslash parses to no key segments, which made maputil.Set panic (#3000).
+		{
+			name:    "lone backslash key is rejected",
+			set:     []string{`\=1`},
+			wantErr: `--state-values-set: invalid assignment "\\=1": empty key`,
+		},
 		{
 			name:    "leading space in first key is rejected",
 			set:     []string{" count=2"},
@@ -248,6 +254,12 @@ func TestNewCLIConfigImplStateValuesSetString(t *testing.T) {
 			name:    "empty key is rejected",
 			set:     []string{"=hello"},
 			wantErr: `--state-values-set-string: invalid assignment "=hello": expected <key>=<value>`,
+		},
+		// A lone backslash matches no assignment, so it is rejected before maputil.Set is reached.
+		{
+			name:    "lone backslash key is rejected",
+			set:     []string{`\=1`},
+			wantErr: `--state-values-set-string: invalid assignment "\\=1": expected <key>=<value>`,
 		},
 		{
 			name:    "leading comma is rejected",
