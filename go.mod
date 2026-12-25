@@ -21,7 +21,7 @@ require (
 	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/helmfile/chartify v0.32.0
 	github.com/helmfile/vals v0.54.0
-	github.com/mattn/go-runewidth v0.0.33
+	github.com/mattn/go-runewidth v0.0.34
 	github.com/otiai10/copy v1.14.1
 	github.com/pkg/errors v0.9.1
 	github.com/sashabaranov/go-openai v1.44.0
