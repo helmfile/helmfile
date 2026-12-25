@@ -532,12 +532,20 @@ func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles
 				}()
 				bytes, err := c.fs.ReadFile(decFile)
 				if err != nil {
-					results <- secretResult{id: secret.id, err: fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err), path: secret.path}
+					results <- secretResult{
+						id:   secret.id,
+						err:  fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err),
+						path: secret.path,
+					}
 					continue
 				}
 				m := map[string]any{}
 				if err := yaml.Unmarshal(bytes, &m); err != nil {
-					results <- secretResult{id: secret.id, err: fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err), path: secret.path}
+					results <- secretResult{
+						id:   secret.id,
+						err:  fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err),
+						path: secret.path,
+					}
 					continue
 				}
 				// All the nested map key should be string. Otherwise we get strange errors due to that
@@ -545,7 +553,11 @@ func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles
 				// See https://github.com/roboll/helmfile/issues/677
 				vals, err := maputil.CastKeysToStrings(m)
 				if err != nil {
-					results <- secretResult{id: secret.id, err: fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err), path: secret.path}
+					results <- secretResult{
+						id:   secret.id,
+						err:  fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err),
+						path: secret.path,
+					}
 					continue
 				}
 				results <- secretResult{id: secret.id, result: vals, path: secret.path}

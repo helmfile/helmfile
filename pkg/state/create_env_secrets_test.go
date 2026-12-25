@@ -62,7 +62,8 @@ func TestEnvironmentHCLSecretsLoadedInOrder(t *testing.T) {
 		Strict:  true,
 		getHelm: func(*HelmState) (helmexec.Interface, error) { return helm, nil },
 	}
-	st, err := c.ParseAndLoad([]byte(content), dir, filepath.Join(dir, "helmfile.yaml"), DefaultEnv, false, true, true, nil, nil)
+	file := filepath.Join(dir, "helmfile.yaml")
+	st, err := c.ParseAndLoad([]byte(content), dir, file, DefaultEnv, false, true, true, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, expected, st.Env.Values)
 
