@@ -136,10 +136,16 @@ func TestFetchDoesNotCacheHTTPErrorResponse(t *testing.T) {
 		fs:         filesystem.DefaultFileSystem(),
 	}
 	src := strings.Replace(server.URL, "://", "://s3cret@", 1) + "/values.yaml?token=s3cret"
-	if _, err := remote.Fetch(src); err == nil {
-		t.Error("first Fetch should fail when the GET request returns 429")
-	} else if strings.Contains(err.Error(), "s3cret") {
+	_, err := remote.Fetch(src)
+	if err == nil {
+		t.Fatal("first Fetch should fail when the GET request returns 429")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "s3cret") {
 		t.Errorf("error leaks credentials: %v", err)
+	}
+	if !strings.Contains(msg, "http code 429") || !strings.Contains(msg, server.URL+"/values.yaml") {
+		t.Errorf("error lacks the status code or the URL: %v", err)
 	}
 
 	path, err := remote.Fetch(src)
