@@ -2138,15 +2138,26 @@ func appendTemplateArg(templateArgs, arg string) string {
 // and no repository "charts" is declared. The working directory cannot tell, as
 // it is another one when helmfile.d holds several files.
 func (st *HelmState) resolveLocalChart(chart string) string {
-	if _, _, ok := resolveRemoteChart(chart); ok {
-		if repo, _ := st.GetRepositoryAndNameFromChartName(chart); repo == nil {
-			dir := filepath.Join(st.basePath, chart)
-			if st.fs.FileExistsAt(filepath.Join(dir, "Chart.yaml")) || st.fs.FileExistsAt(filepath.Join(dir, "kustomization.yaml")) {
-				return dir
-			}
-		}
+	if _, _, ok := resolveRemoteChart(chart); !ok {
+		return normalizeChart(st.basePath, chart)
 	}
+	// A chart of a repository listed in `repositories:` is never taken for a local one.
+	if repo, _ := st.GetRepositoryAndNameFromChartName(chart); repo != nil {
+		return normalizeChart(st.basePath, chart)
+	}
+	if dir := filepath.Join(st.basePath, chart); st.isChartDirectory(dir) {
+		return dir
+	}
+
 	return normalizeChart(st.basePath, chart)
+}
+
+// isChartDirectory reports whether dir is a helm chart or a kustomization, the
+// two layouts chartify builds into a chart. Any other directory may just share
+// the name of a remote chart, like "charts/foo" for the repository "charts".
+func (st *HelmState) isChartDirectory(dir string) bool {
+	return st.fs.FileExistsAt(filepath.Join(dir, "Chart.yaml")) ||
+		st.fs.FileExistsAt(filepath.Join(dir, "kustomization.yaml"))
 }
 
 // processLocalChart handles local chart processing
