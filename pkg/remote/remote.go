@@ -626,9 +626,7 @@ func (g *HttpGetter) Get(wd, src, dst string) error {
 	}
 
 	resp, err := http.Get(src)
-
 	if err != nil {
-		fmt.Printf("Error %v", err)
 		return err
 	}
 
