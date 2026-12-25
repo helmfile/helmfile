@@ -85,9 +85,11 @@ func TestLocalChartWithoutDotSlashIsChartified(t *testing.T) {
 	st.RenderedValues = map[string]any{}
 
 	helm := &exectest.Helm{Helm3: true, ChartsMutex: &sync.Mutex{}}
-	_, _, errs := st.PrepareCharts(helm, t.TempDir(), 1, "template", ChartPrepareOptions{SkipResolve: true})
+	charts, _, errs := st.PrepareCharts(helm, t.TempDir(), 1, "template", ChartPrepareOptions{SkipResolve: true})
 	t.Cleanup(st.CleanupChartifyTempDirs)
 	require.Empty(t, errs)
+	// The release must run on the chartified chart, not on the source directory.
+	assert.NotEqual(t, chartDir, charts[PrepareChartKey{Name: "app"}])
 }
 
 // A directory that only holds values is not a chart. A kustomization is built as one.
