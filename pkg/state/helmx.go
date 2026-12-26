@@ -1025,7 +1025,7 @@ func (st *HelmState) PrepareChartify(helm helmexec.Interface, release *ReleaseSp
 	for _, d := range release.Dependencies {
 		chart := d.Chart
 		resolvesToChartDir := false
-		normalizedChart := normalizeChart(st.basePath, chart)
+		normalizedChart := st.resolveLocalChart(chart)
 		if st.fs.DirectoryExistsAt(normalizedChart) {
 			var err error
 			resolvesToChartDir = true

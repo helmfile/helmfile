@@ -2132,6 +2132,34 @@ func appendTemplateArg(templateArgs, arg string) string {
 	return templateArgs + " " + arg
 }
 
+// resolveLocalChart is normalizeChart that also finds a local chart written
+// without "./", such as "charts/foo", which reads like "repo/chart". It is local
+// if that directory next to the state file has a Chart.yaml or kustomization.yaml
+// and no repository "charts" is declared. The working directory cannot tell, as
+// it is another one when helmfile.d holds several files.
+func (st *HelmState) resolveLocalChart(chart string) string {
+	if _, _, ok := resolveRemoteChart(chart); !ok {
+		return normalizeChart(st.basePath, chart)
+	}
+	// A chart of a repository listed in `repositories:` is never taken for a local one.
+	if repo, _ := st.GetRepositoryAndNameFromChartName(chart); repo != nil {
+		return normalizeChart(st.basePath, chart)
+	}
+	if dir := filepath.Join(st.basePath, chart); st.isChartDirectory(dir) {
+		return dir
+	}
+
+	return normalizeChart(st.basePath, chart)
+}
+
+// isChartDirectory reports whether dir is a helm chart or a kustomization, the
+// two layouts chartify builds into a chart. Any other directory may just share
+// the name of a remote chart, like "charts/foo" for the repository "charts".
+func (st *HelmState) isChartDirectory(dir string) bool {
+	return st.fs.FileExistsAt(filepath.Join(dir, "Chart.yaml")) ||
+		st.fs.FileExistsAt(filepath.Join(dir, "kustomization.yaml"))
+}
+
 // processLocalChart handles local chart processing
 func (st *HelmState) processLocalChart(normalizedChart, dir string, release *ReleaseSpec, helmfileCommand string, opts ChartPrepareOptions, isLocal bool) (string, error) {
 	chartPath := normalizedChart
@@ -2289,7 +2317,7 @@ func (st *HelmState) prepareChartForRelease(release *ReleaseSpec, helm helmexec.
 		}
 	}
 
-	isLocal := st.fs.DirectoryExistsAt(normalizeChart(st.basePath, chartName))
+	isLocal := st.fs.DirectoryExistsAt(st.resolveLocalChart(chartName))
 
 	chartification, clean, err := st.PrepareChartify(helm, release, chartPath, workerIndex)
 
@@ -2319,13 +2347,13 @@ func (st *HelmState) prepareChartForRelease(release *ReleaseSpec, helm helmexec.
 		// When using transformers with local charts like "../chart", the chartify process
 		// needs an absolute path, otherwise it tries "helm pull ../chart" which fails
 		if isLocal {
-			chartPath = normalizeChart(st.basePath, chartPath)
+			chartPath = st.resolveLocalChart(chartPath)
 		}
 		chartPath, buildDeps, err = st.processChartification(chartification, release, chartPath, opts, skipDeps, helmfileCommand)
 		if err != nil {
 			return &chartPrepareResult{err: err}
 		}
-	} else if normalizedChart := normalizeChart(st.basePath, chartPath); st.fs.DirectoryExistsAt(normalizedChart) {
+	} else if normalizedChart := st.resolveLocalChart(chartPath); st.fs.DirectoryExistsAt(normalizedChart) {
 		chartPath, err = st.processLocalChart(normalizedChart, dir, release, helmfileCommand, opts, isLocal)
 		if err != nil {
 			return &chartPrepareResult{err: err}
