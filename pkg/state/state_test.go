@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/helmfile/vals"
@@ -3017,6 +3018,62 @@ func TestHelmState_SyncReleasesAffectedReleasesWithReinstallIfForbidden(t *testi
 			if !testEq(affectedReleases.Deleted, tt.wantAffected.Deleted) {
 				t.Errorf("HelmState.SyncReleases() deleted failed for [%s] = %v, want %v", tt.name, affectedReleases.Deleted, tt.wantAffected.Deleted)
 			}
+		})
+	}
+}
+
+func TestHelmState_SyncReleasesContinuesAfterFailedReinstall(t *testing.T) {
+	// The hook command does not exist, so the hook fails when its event fires.
+	failingHook := func(evt string) []event.Hook {
+		return []event.Hook{{Events: []string{evt}, Command: "no-such-hook-command"}}
+	}
+
+	tests := []struct {
+		name    string
+		release ReleaseSpec
+	}{
+		{
+			name:    "uninstall fails",
+			release: ReleaseSpec{Name: "a-forbidden-error"},
+		},
+		{
+			name:    "preuninstall hook fails",
+			release: ReleaseSpec{Name: "a-forbidden", Hooks: failingHook("preuninstall")},
+		},
+		{
+			name:    "postuninstall hook fails",
+			release: ReleaseSpec{Name: "a-forbidden", Hooks: failingHook("postuninstall")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.release.Chart = "foo"
+			tt.release.UpdateStrategy = UpdateStrategyReinstallIfForbidden
+			state := &HelmState{
+				Releases:       []ReleaseSpec{tt.release, {Name: "b", Chart: "foo"}},
+				logger:         logger,
+				fs:             filesystem.DefaultFileSystem(),
+				valsRuntime:    valsRuntime,
+				RenderedValues: map[string]any{},
+			}
+			// The release already exists, so its upgrade is forbidden.
+			helm := &exectest.Helm{Releases: []exectest.Release{{Name: tt.release.Name}}}
+
+			affectedReleases := AffectedReleases{}
+			done := make(chan []error, 1)
+			go func() {
+				done <- state.SyncReleases(&affectedReleases, helm, []string{}, 1)
+			}()
+
+			select {
+			case errs := <-done:
+				require.Len(t, errs, 1)
+			case <-time.After(10 * time.Second):
+				t.Fatal("SyncReleases() did not return after a failed reinstall")
+			}
+			assert.True(t, testEq(affectedReleases.Failed, []*exectest.Release{{Name: tt.release.Name}}), "failed: %v", affectedReleases.Failed)
+			assert.True(t, testEq(affectedReleases.Upgraded, []*exectest.Release{{Name: "b"}}), "upgraded: %v", affectedReleases.Upgraded)
+			assert.Empty(t, affectedReleases.Reinstalled)
 		})
 	}
 }

@@ -1560,18 +1560,22 @@ func (st *HelmState) performSyncOrReinstallOfRelease(affectedReleases *AffectedR
 		release.DeleteWait = &deleteWaitFlag
 		args = st.appendDeleteWaitFlags(args, release)
 		deletionFlags := st.appendConnectionFlags(args, release)
+		var relErr *ReleaseError
 		m.Lock()
 		if _, err := st.triggerReleaseEvent("preuninstall", nil, release, "sync", context.Ctx); err != nil {
 			affectedReleases.Failed = append(affectedReleases.Failed, release)
-			return newReleaseFailedError(release, err)
+			relErr = newReleaseFailedError(release, err)
 		} else if err := helm.DeleteRelease(context, release.Name, deletionFlags...); err != nil {
 			affectedReleases.Failed = append(affectedReleases.Failed, release)
-			return newReleaseFailedError(release, err)
+			relErr = newReleaseFailedError(release, err)
 		} else if _, err := st.triggerReleaseEvent("postuninstall", nil, release, "sync", context.Ctx); err != nil {
 			affectedReleases.Failed = append(affectedReleases.Failed, release)
-			return newReleaseFailedError(release, err)
+			relErr = newReleaseFailedError(release, err)
 		}
 		m.Unlock()
+		if relErr != nil {
+			return relErr
+		}
 	}
 	if err := st.withChartOperationLock(release, chart, func() error {
 		return helm.SyncRelease(context, release.Name, chart, release.Namespace, flags...)
