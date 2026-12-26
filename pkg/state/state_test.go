@@ -3765,7 +3765,7 @@ generated: 2019-05-16T15:42:45.50486+09:00
 	state = injectFs(state, fs)
 	errs := state.UpdateDeps(helm, false, false)
 
-	want := []string{"/example", "./example", generatedDir}
+	want := []string{"/example", filepath.Join(basePath, "example"), generatedDir}
 	if !reflect.DeepEqual(helm.Charts, want) {
 		t.Errorf("HelmState.UpdateDeps() = %v, want %v", helm.Charts, want)
 	}
@@ -3784,6 +3784,37 @@ generated: 2019-05-16T15:42:45.50486+09:00
 	if resolved.Releases[4].Version != "1.4.0" {
 		t.Errorf("HelmState.ResolveDeps() - unexpected version number: expected=1.4.0, got=%s", resolved.Releases[6].Version)
 	}
+}
+
+func TestHelmState_UpdateDeps_LocalChartOutsideWorkingDirectory(t *testing.T) {
+	// helmfile.d with several files does not change into the directory of each
+	// file, so the working directory differs from the base path.
+	root := filepath.ToSlash(t.TempDir())
+	basePath := root + "/helmfile.d"
+	helm := &exectest.Helm{}
+	state := &HelmState{
+		basePath: basePath,
+		FilePath: basePath + "/apps.yaml",
+		Releases: []ReleaseSpec{
+			{Name: "dotted", Chart: "../charts/app"},
+			{Name: "plain", Chart: "charts/other"},
+		},
+		logger: helmexec.NewLogger(io.Discard, "debug"),
+	}
+
+	fs := testhelper.NewTestFs(map[string]string{
+		root + "/charts/app/Chart.yaml":       `name: app`,
+		basePath + "/charts/other/Chart.yaml": `name: other`,
+	})
+	fs.Cwd = root
+	state = injectFs(state, fs)
+
+	errs := state.UpdateDeps(helm, false, false)
+	require.Empty(t, errs)
+	assert.Equal(t, []string{
+		filepath.Join(root, "charts", "app"),
+		filepath.Join(basePath, "charts", "other"),
+	}, helm.Charts)
 }
 
 func TestHelmState_UpdateDeps_OCIUnderscores(t *testing.T) {
