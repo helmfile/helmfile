@@ -3954,6 +3954,181 @@ generated: 2024-09-12T20:26:45Z
 		"a release without a version must get the latest locked version, not another release's older pin")
 }
 
+func TestHelmState_ResolveDeps_SameChartNameInDifferentRepositories(t *testing.T) {
+	repositories := []RepositorySpec{
+		{Name: "team-a", URL: "https://a.example.com/charts"},
+		{Name: "team-b", URL: "https://b.example.com/charts"},
+		{Name: "oci", URL: "registry.example.com", OCI: true},
+		{Name: "oci-mirror", URL: "mirror.example.com", OCI: true},
+	}
+
+	tests := []struct {
+		name     string
+		locked   []ResolvedChartDependency
+		releases []ReleaseSpec
+		// unselected are the releases that a selector has removed from releases
+		unselected []ReleaseSpec
+		want       []string
+		wantErr    bool
+	}{
+		{
+			name: "oci and http repositories",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "oci://registry.example.com/a", Version: "1.4.0"},
+				{ChartName: "app", Repository: "https://b.example.com/charts", Version: "9.0.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "oci/a/app"},
+				{Name: "a-range", Chart: "oci/a/app", Version: ">=1.0.0"},
+				{Name: "b", Chart: "team-b/app"},
+			},
+			want: []string{"1.4.0", "1.4.0", "9.0.0"},
+		},
+		{
+			name: "oci charts with the same last path segment",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "oci://registry.example.com/a", Version: "1.4.0"},
+				{ChartName: "app", Repository: "oci://registry.example.com/b", Version: "9.0.0"},
+				{ChartName: "app", Repository: "oci://registry.example.com", Version: "5.0.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "oci/a/app"},
+				{Name: "b", Chart: "oci/b/app"},
+				{Name: "root", Chart: "oci/app"},
+			},
+			want: []string{"1.4.0", "9.0.0", "5.0.0"},
+		},
+		{
+			name: "old lock file with the full oci path as the name",
+			locked: []ResolvedChartDependency{
+				{ChartName: "a/app", Repository: "oci://registry.example.com", Version: "1.4.0"},
+				{ChartName: "app", Repository: "https://b.example.com/charts", Version: "9.0.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "oci/a/app"},
+				{Name: "b", Chart: "team-b/app"},
+			},
+			want: []string{"1.4.0", "9.0.0"},
+		},
+		{
+			name: "repository url changed since the lock file was written",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "https://old.example.com/charts", Version: "1.4.0"},
+			},
+			releases: []ReleaseSpec{{Name: "a", Chart: "team-a/app"}},
+			want:     []string{"1.4.0"},
+		},
+		{
+			name: "lock file without repositories",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Version: "1.4.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "team-a/app"},
+				{Name: "oci", Chart: "oci/a/app"},
+			},
+			want: []string{"1.4.0", "1.4.0"},
+		},
+		{
+			name: "only another repository has a version that satisfies the constraint",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "oci://registry.example.com/a", Version: "1.4.0"},
+				{ChartName: "app", Repository: "https://b.example.com/charts", Version: "9.0.0"},
+			},
+			releases: []ReleaseSpec{{Name: "a", Chart: "oci/a/app", Version: ">=2.0.0"}},
+			wantErr:  true,
+		},
+		{
+			name: "release added since the lock file was written",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "oci://registry.example.com/a", Version: "1.4.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "oci/a/app"},
+				{Name: "b", Chart: "oci/b/app"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "only the release added since the lock file was written is selected",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "oci://registry.example.com/a", Version: "1.4.0"},
+			},
+			releases:   []ReleaseSpec{{Name: "b", Chart: "oci/b/app"}},
+			unselected: []ReleaseSpec{{Name: "a", Chart: "oci/a/app"}},
+			wantErr:    true,
+		},
+		{
+			name: "release added since an old lock file with the full oci path was written",
+			locked: []ResolvedChartDependency{
+				{ChartName: "a/app", Repository: "oci://registry.example.com", Version: "1.4.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "oci/a/app"},
+				{Name: "mirror", Chart: "oci-mirror/a/app"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "release added with the exact version locked for another repository",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "oci://registry.example.com/a", Version: "1.4.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "oci/a/app"},
+				{Name: "b", Chart: "oci/b/app", Version: "1.4.0"},
+			},
+			want: []string{"1.4.0", "1.4.0"},
+		},
+		{
+			name: "one of the repository urls changed since the lock file was written",
+			locked: []ResolvedChartDependency{
+				{ChartName: "app", Repository: "https://old.example.com/charts", Version: "1.4.0"},
+				{ChartName: "app", Repository: "https://b.example.com/charts", Version: "9.0.0"},
+			},
+			releases: []ReleaseSpec{
+				{Name: "a", Chart: "team-a/app"},
+				{Name: "b", Chart: "team-b/app"},
+			},
+			want: []string{"1.4.0", "9.0.0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lock, err := yaml.Marshal(ChartLockedRequirements{Version: "1.1.0", ResolvedDependencies: tt.locked})
+			require.NoError(t, err)
+
+			state := &HelmState{
+				basePath:     "/src",
+				FilePath:     "/src/helmfile.yaml",
+				Releases:     tt.releases,
+				Repositories: repositories,
+				logger:       helmexec.NewLogger(io.Discard, "debug"),
+			}
+			if len(tt.unselected) > 0 {
+				state.OrginReleases = slices.Concat(tt.unselected, tt.releases)
+			}
+
+			fs := testhelper.NewTestFs(map[string]string{"/src/helmfile.lock": string(lock)})
+			fs.Cwd = "/src"
+			state = injectFs(state, fs)
+
+			resolved, err := state.ResolveDeps()
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+
+			got := make([]string, 0, len(resolved.Releases))
+			for _, r := range resolved.Releases {
+				got = append(got, r.Version)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestHelmState_ResolveDeps_NoLockFile(t *testing.T) {
 	logger := helmexec.NewLogger(io.Discard, "debug")
 	state := &HelmState{

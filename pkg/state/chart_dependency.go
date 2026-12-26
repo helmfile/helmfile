@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -74,6 +75,21 @@ func (d *UnresolvedDependencies) Add(chart, url, versionConstraint, alias string
 	})
 }
 
+// contains reports whether the locked dependency is for the chart and repository of any of the unresolved ones.
+func (d *UnresolvedDependencies) contains(locked ResolvedChartDependency) bool {
+	name, repository := locked.ChartName, locked.Repository
+	if strings.HasPrefix(repository, "oci://") {
+		// Old lock files may use the full path as name
+		name, repository = ociDependencyChartName(name), ociDependencyRepoURL(name, repository)
+	}
+	for _, dep := range d.deps[name] {
+		if dep.Repository == repository {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *UnresolvedDependencies) ToChartRequirements() *ChartRequirements {
 	deps := []unresolvedChartDependency{}
 
@@ -139,6 +155,53 @@ func (d *ResolvedDependencies) Get(chart, versionConstraint string) (string, err
 	return "", fmt.Errorf("no resolved dependency found for \"%s\", running \"helmfile deps\" may resolve the issue", chart)
 }
 
+// lockedChart is a name and repository URL under which a chart can be recorded in the lock file.
+type lockedChart struct {
+	name, repository string
+}
+
+// getLocked returns the version locked for the chart recorded as any of the candidates, in order of preference.
+//
+// Charts from different repositories can have the same name, e.g. OCI charts with the same last path segment,
+// so the entries of the chart's own repository are used whenever there are any. The name alone decides only when
+// there are none, e.g. because the repository URL has changed since the lock file was written. Entries that belong to
+// another known dependency are left out then, unless they are locked at the very version that is asked for.
+func (d *ResolvedDependencies) getLocked(candidates []lockedChart, versionConstraint string, known *UnresolvedDependencies) (string, error) {
+	for _, c := range candidates {
+		own := d.filter(c.name, func(dep ResolvedChartDependency) bool {
+			return dep.Repository == c.repository
+		})
+		if len(own.deps) > 0 {
+			return own.Get(c.name, versionConstraint)
+		}
+	}
+
+	var (
+		ver string
+		err error
+	)
+	for _, c := range candidates {
+		free := d.filter(c.name, func(dep ResolvedChartDependency) bool {
+			return dep.Version == versionConstraint || !known.contains(dep)
+		})
+		if ver, err = free.Get(c.name, versionConstraint); err == nil {
+			break
+		}
+	}
+	return ver, err
+}
+
+// filter returns the dependencies recorded under the chart name for which keep returns true.
+func (d *ResolvedDependencies) filter(chart string, keep func(ResolvedChartDependency) bool) *ResolvedDependencies {
+	filtered := &ResolvedDependencies{deps: map[string][]ResolvedChartDependency{}}
+	for _, dep := range d.deps[chart] {
+		if keep(dep) {
+			filtered.deps[chart] = append(filtered.deps[chart], dep)
+		}
+	}
+	return filtered
+}
+
 func dedupResolvedDependencies(deps []ResolvedChartDependency) []ResolvedChartDependency {
 	seen := map[string]bool{}
 	result := make([]ResolvedChartDependency, 0, len(deps))
@@ -199,6 +262,11 @@ func resolveDependencies(st *HelmState, depMan *chartDependencyManager, unresolv
 		repoToSpec[r.Name] = r
 	}
 
+	// Some commands limit st.Releases to the selected ones before getting here, while the lock file is for all of them.
+	all := *st
+	all.Releases = slices.Concat(st.OrginReleases, st.Releases)
+	_, known := getUnresolvedDependenciess(&all)
+
 	updated := *st
 	for i, r := range updated.Releases {
 		repo, chart, ok := resolveRemoteChart(r.Chart)
@@ -213,19 +281,20 @@ func resolveDependencies(st *HelmState, depMan *chartDependencyManager, unresolv
 			continue
 		}
 
-		// For OCI charts, the dependency name in the lock file is the chart basename
-		// (last path segment), not the full path. Apply the same transformation as
-		// getUnresolvedDependenciess to ensure the lookup matches (see issue #954).
-		lookupChart := chart
+		candidates := []lockedChart{{name: chart, repository: repoSpec.URL}}
 		if repoSpec.OCI {
-			lookupChart = ociDependencyChartName(chart)
+			// For OCI charts, the dependency name in the lock file is the chart basename
+			// (last path segment), not the full path. Apply the same transformation as
+			// getUnresolvedDependenciess to ensure the lookup matches (see issue #954).
+			ociBaseURL := fmt.Sprintf("oci://%s", repoSpec.URL)
+			candidates = []lockedChart{
+				{name: ociDependencyChartName(chart), repository: ociDependencyRepoURL(chart, ociBaseURL)},
+				// Backward compatibility: old lock files may use the full path as name
+				{name: chart, repository: ociBaseURL},
+			}
 		}
 
-		ver, err := resolved.Get(lookupChart, r.Version)
-		if err != nil && repoSpec.OCI && lookupChart != chart {
-			// Backward compatibility: old lock files may use the full path as name
-			ver, err = resolved.Get(chart, r.Version)
-		}
+		ver, err := resolved.getLocked(candidates, r.Version, known)
 		if err != nil {
 			return nil, err
 		}
