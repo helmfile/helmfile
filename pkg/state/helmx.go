@@ -1034,7 +1034,9 @@ func (st *HelmState) PrepareChartify(helm helmexec.Interface, release *ReleaseSp
 			//   Error: directory /tmp/chartify945964195/myapp-57fb4495cf/test/integration/charts/httpbin not found]
 			// which is due to that the temporary chart is generated outside of the current working directory/basePath,
 			// and therefore the relative path in `chart` points to somewhere inexistent.
-			chart, err = filepath.Abs(filepath.Join(st.basePath, chart))
+			// Pass the very path whose existence was checked: normalizeChart joins a relative
+			// path with the helmfile's directory and keeps an absolute one as written.
+			chart, err = filepath.Abs(normalizedChart)
 			if err != nil {
 				return nil, clean, err
 			}
