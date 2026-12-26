@@ -3812,7 +3812,6 @@ func (st *HelmState) TestReleases(helm helmexec.Interface, cleanup bool, timeout
 		}
 
 		flags = st.appendConnectionFlags(flags, &release)
-		flags = st.appendChartDownloadFlags(flags, &release)
 
 		testContext := st.createHelmContext(&release, workerIndex)
 		testContext.Ctx = ctx
