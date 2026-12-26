@@ -476,7 +476,7 @@ func (c *StateCreator) loadEnvValues(st *HelmState, name string, failOnMissingEn
 // For all keepFileExtensions, the decrypted files will be retained
 // with the specified extensions
 // They will not be parsed nor added to the envVals.
-// Only their decrypted filePath will be returned
+// Only their decrypted filePath will be returned, in the order of envSecretFiles
 // Up to the caller to remove them
 func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles []string, envVals map[string]any, keepFileExtensions []string) ([]string, error) {
 	var errs []error
@@ -493,6 +493,8 @@ func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles
 		result map[string]any
 		err    error
 		path   string
+		// keptFile is the decrypted file to be retained, if any
+		keptFile string
 	}
 
 	type secretInput struct {
@@ -515,44 +517,50 @@ func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles
 				release := &ReleaseSpec{}
 				decFile, err := helm.DecryptSecret(st.createHelmContext(release, 0), secret.path)
 				if err != nil {
-					results <- secretResult{secret.id, nil, err, secret.path}
+					results <- secretResult{id: secret.id, err: err, path: secret.path}
 					continue
 				}
-				for _, ext := range keepFileExtensions {
-					if strings.HasSuffix(secret.path, ext) {
-						decryptedFilesKeeper = append(decryptedFilesKeeper, decFile)
-					}
+				if slices.ContainsFunc(keepFileExtensions, func(ext string) bool { return strings.HasSuffix(secret.path, ext) }) {
+					results <- secretResult{id: secret.id, path: secret.path, keptFile: decFile}
+					continue
 				}
 				// nolint: staticcheck
 				defer func() {
-					if !slices.Contains(decryptedFilesKeeper, decFile) {
-						if err := c.fs.DeleteFile(decFile); err != nil {
-							c.logger.Warnf("removing decrypted file %s: %w", decFile, err)
-						}
+					if err := c.fs.DeleteFile(decFile); err != nil {
+						c.logger.Warnf("removing decrypted file %s: %w", decFile, err)
 					}
 				}()
-				var vals map[string]any
-				if !slices.Contains(decryptedFilesKeeper, decFile) {
-					bytes, err := c.fs.ReadFile(decFile)
-					if err != nil {
-						results <- secretResult{secret.id, nil, fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err), secret.path}
-						continue
+				bytes, err := c.fs.ReadFile(decFile)
+				if err != nil {
+					results <- secretResult{
+						id:   secret.id,
+						err:  fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err),
+						path: secret.path,
 					}
-					m := map[string]any{}
-					if err := yaml.Unmarshal(bytes, &m); err != nil {
-						results <- secretResult{secret.id, nil, fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err), secret.path}
-						continue
-					}
-					// All the nested map key should be string. Otherwise we get strange errors due to that
-					// mergo or reflect is unable to merge map[any]any with map[string]any or vice versa.
-					// See https://github.com/roboll/helmfile/issues/677
-					vals, err = maputil.CastKeysToStrings(m)
-					if err != nil {
-						results <- secretResult{secret.id, nil, fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err), secret.path}
-						continue
-					}
+					continue
 				}
-				results <- secretResult{secret.id, vals, nil, secret.path}
+				m := map[string]any{}
+				if err := yaml.Unmarshal(bytes, &m); err != nil {
+					results <- secretResult{
+						id:   secret.id,
+						err:  fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err),
+						path: secret.path,
+					}
+					continue
+				}
+				// All the nested map key should be string. Otherwise we get strange errors due to that
+				// mergo or reflect is unable to merge map[any]any with map[string]any or vice versa.
+				// See https://github.com/roboll/helmfile/issues/677
+				vals, err := maputil.CastKeysToStrings(m)
+				if err != nil {
+					results <- secretResult{
+						id:   secret.id,
+						err:  fmt.Errorf("failed to load environment secrets file \"%s\": %v", secret.path, err),
+						path: secret.path,
+					}
+					continue
+				}
+				results <- secretResult{id: secret.id, result: vals, path: secret.path}
 			}
 		},
 		func() {
@@ -565,6 +573,9 @@ func (c *StateCreator) scatterGatherEnvSecretFiles(st *HelmState, envSecretFiles
 			close(results)
 
 			for _, result := range sortedSecrets {
+				if result.keptFile != "" {
+					decryptedFilesKeeper = append(decryptedFilesKeeper, result.keptFile)
+				}
 				if result.err != nil {
 					errs = append(errs, result.err)
 				} else {
