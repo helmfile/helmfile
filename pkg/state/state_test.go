@@ -3817,6 +3817,30 @@ func TestHelmState_UpdateDeps_LocalChartOutsideWorkingDirectory(t *testing.T) {
 	}, helm.Charts)
 }
 
+// A release built by chartify from `dependencies` has no chart of its own, so
+// nothing is updated for it, not even when the helmfile sits in a chart.
+func TestHelmState_UpdateDeps_ReleaseWithoutChart(t *testing.T) {
+	basePath := filepath.ToSlash(t.TempDir())
+	helm := &exectest.Helm{}
+	state := &HelmState{
+		basePath: basePath,
+		FilePath: basePath + "/helmfile.yaml",
+		Releases: []ReleaseSpec{
+			{Name: "app", Dependencies: []Dependency{{Chart: "stable/foo"}}},
+		},
+		logger: helmexec.NewLogger(io.Discard, "debug"),
+	}
+
+	fs := testhelper.NewTestFs(map[string]string{
+		basePath + "/Chart.yaml": `name: colocated`,
+	})
+	fs.Cwd = basePath
+	state = injectFs(state, fs)
+
+	require.Empty(t, state.UpdateDeps(helm, false, false))
+	assert.Empty(t, helm.Charts)
+}
+
 func TestHelmState_UpdateDeps_OCIUnderscores(t *testing.T) {
 	helm := &exectest.Helm{
 		UpdateDepsCallbacks: map[string]func(string) error{},

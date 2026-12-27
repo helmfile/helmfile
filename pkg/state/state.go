@@ -4213,17 +4213,28 @@ func (st *HelmState) UpdateDeps(helm helmexec.Interface, includeNeeds bool, incl
 	var errs []error
 
 	for _, release := range releases {
+		// A release without a chart is built by chartify from its dependencies.
+		// Resolving "" would point at the helmfile's own directory.
+		if release.ChartPathOrName() == "" {
+			st.logger.Debugf("skipped updating dependencies for %s as it has no chart", release.Name)
+			continue
+		}
+
 		// A local chart is relative to the helmfile, which is not the working
 		// directory when helmfile.d holds several files.
 		chart := st.resolveLocalChart(release.ChartPathOrName())
 		if !st.fs.DirectoryExistsAt(chart) {
 			st.logger.Debugf("skipped updating dependencies for remote chart %s", release.Chart)
-		} else if !st.fs.FileExistsAt(filepath.Join(chart, "Chart.yaml")) {
+			continue
+		}
+
+		if !st.fs.FileExistsAt(filepath.Join(chart, "Chart.yaml")) {
 			st.logger.Debugf("skipped updating dependencies for %s as it does not have a Chart.yaml", release.Chart)
-		} else {
-			if err := helm.UpdateDeps(chart); err != nil {
-				errs = append(errs, err)
-			}
+			continue
+		}
+
+		if err := helm.UpdateDeps(chart); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
