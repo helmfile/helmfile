@@ -135,6 +135,12 @@ func (hl *HCLLoader) HCLRender() (map[string]any, error) {
 		localsCty[k][localsAccessorPrefix] = localFileCty[localsAccessorPrefix]
 	}
 
+	// With no value defined (e.g. everything is commented out, or there are only
+	// locals) there is no object to convert below.
+	if len(HelmfileHCLValues) == 0 {
+		return map[string]any{}, nil
+	}
+
 	// Decode Values
 	dagHelmfileValuePlan, err := hl.createDAGGraph(HelmfileHCLValues, ValuesBlockIdentifier)
 	if err != nil {

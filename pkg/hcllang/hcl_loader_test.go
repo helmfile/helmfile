@@ -568,3 +568,31 @@ func TestHCL_CIDRFunctions(t *testing.T) {
 		t.Error(diff)
 	}
 }
+
+// TestHCL_NoValues tests that files which define no value render an empty map
+func TestHCL_NoValues(t *testing.T) {
+	tests := []struct {
+		name string
+		file string
+	}{
+		{name: "comments only", file: "testdata/no_values_comment.hcl"},
+		{name: "empty values block", file: "testdata/no_values_empty_block.hcl"},
+		{name: "locals only", file: "testdata/no_values_locals_only.hcl"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := newHCLLoader()
+			l.AddFile(tt.file)
+
+			actual, err := l.HCLRender()
+			if err != nil {
+				t.Fatalf("Render error: %s", err.Error())
+			}
+
+			if diff := cmp.Diff(map[string]any{}, actual); diff != "" {
+				t.Error(diff)
+			}
+		})
+	}
+}
