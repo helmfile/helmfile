@@ -825,14 +825,14 @@ func (a *App) PrintState(c StateConfigProvider) error {
 				for i := range run.state.Releases {
 					r := run.state.Releases[i]
 
-					values, err := run.state.LoadYAMLForEmbedding(&r, r.Values, r.MissingFileHandler, r.ValuesPathPrefix)
+					values, err := run.state.LoadYAMLForEmbedding(&r, r.Values, r.MissingFileHandler, "values", r.ValuesPathPrefix)
 					if err != nil {
 						return []error{err}
 					}
 
 					run.state.Releases[i].Values = values
 
-					secrets, err := run.state.LoadYAMLForEmbedding(&r, r.Secrets, r.MissingFileHandler, r.ValuesPathPrefix)
+					secrets, err := run.state.LoadYAMLForEmbedding(&r, r.Secrets, r.MissingFileHandler, "secrets", r.ValuesPathPrefix)
 					if err != nil {
 						return []error{err}
 					}

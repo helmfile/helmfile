@@ -4770,7 +4770,7 @@ releases:
 				printErr = app.PrintState(embedValuesConfigImpl{skipCharts: tt.skipCharts})
 			})
 			require.NoError(t, err)
-			require.ErrorContains(t, printErr, `matching "missing.yaml" does not exist`)
+			require.ErrorContains(t, printErr, tt.key+` file matching "missing.yaml" does not exist`)
 			assert.Empty(t, out)
 		})
 	}

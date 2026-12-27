@@ -702,7 +702,7 @@ func TestReleaseSecretsAndEmbeddedValuesMissingGitBranch(t *testing.T) {
 			})
 
 			t.Run("embedded values", func(t *testing.T) {
-				values, err := state.LoadYAMLForEmbedding(release, release.Values, release.MissingFileHandler, release.ValuesPathPrefix)
+				values, err := state.LoadYAMLForEmbedding(release, release.Values, release.MissingFileHandler, "values", release.ValuesPathPrefix)
 				if tt.wantErr != "" {
 					require.ErrorContains(t, err, tt.wantErr)
 					return
