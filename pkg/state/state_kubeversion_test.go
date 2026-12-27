@@ -4,6 +4,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/helmfile/helmfile/pkg/environment"
+	"github.com/helmfile/helmfile/pkg/exectest"
 )
 
 // TestAppendApiVersionsFlags_KubeVersion tests that kubeVersion is properly
@@ -68,6 +71,54 @@ func TestAppendApiVersionsFlags_KubeVersion(t *testing.T) {
 						"Should not have --kube-version flag when nothing is set")
 				}
 			}
+		})
+	}
+}
+
+// TestLintReleases_KubeVersion checks that helm lint gets the kubeVersion set in
+// the helmfile, as helm template does.
+func TestLintReleases_KubeVersion(t *testing.T) {
+	tests := []struct {
+		name               string
+		stateKubeVersion   string
+		releaseKubeVersion string
+		want               []string
+	}{
+		{
+			name:             "top-level kubeVersion",
+			stateKubeVersion: "1.30.0",
+			want:             []string{"--kube-version", "1.30.0"},
+		},
+		{
+			name:               "release kubeVersion takes precedence",
+			stateKubeVersion:   "1.30.0",
+			releaseKubeVersion: "1.31.0",
+			want:               []string{"--kube-version", "1.31.0"},
+		},
+		{
+			name: "no kubeVersion",
+			want: []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				basePath:       "./",
+				Releases:       []ReleaseSpec{{Name: "test-release", Chart: "test/chart", KubeVersion: tt.releaseKubeVersion}},
+				KubeVersion:    tt.stateKubeVersion,
+				Env:            environment.Environment{Name: "default"},
+				RenderedValues: map[string]any{},
+				logger:         logger,
+				valsRuntime:    valsRuntime,
+			}
+			helm := &exectest.Helm{}
+
+			errs := state.LintReleases(helm, nil, nil, 1)
+
+			require.Empty(t, errs)
+			require.Len(t, helm.Linted, 1)
+			require.Equal(t, tt.want, helm.Linted[0].Flags)
 		})
 	}
 }

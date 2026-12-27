@@ -3008,6 +3008,11 @@ func (st *HelmState) LintReleases(helm helmexec.Interface, additionalValues []st
 		if err != nil {
 			errs = append(errs, err)
 		}
+		// helm lint renders the templates, so give it the kubeVersion that helm template gets.
+		// It is not part of flagsForLint, which helm unittest shares.
+		if kubeVersion := st.getKubeVersion(&release, ""); kubeVersion != "" {
+			flags = append(flags, "--kube-version", kubeVersion)
+		}
 		for _, value := range additionalValues {
 			valfile, err := filepath.Abs(value)
 			if err != nil {
