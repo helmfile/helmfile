@@ -258,3 +258,56 @@ releases:
 		})
 	})
 }
+
+func TestSyncAndApply_EnforceNeedsAreInstalled(t *testing.T) {
+	for name, run := range map[string]func(*App, applyConfig) error{
+		"sync":  func(app *App, c applyConfig) error { return app.Sync(c) },
+		"apply": func(app *App, c applyConfig) error { return app.Apply(c) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			helm := &exectest.Helm{
+				DiffMutex:     &sync.Mutex{},
+				ChartsMutex:   &sync.Mutex{},
+				ReleasesMutex: &sync.Mutex{},
+			}
+			valsRuntime, err := vals.New(vals.Options{CacheSize: 32})
+			require.NoError(t, err)
+
+			app := appWithFs(&App{
+				OverrideHelmBinary:              DefaultHelmBinary,
+				fs:                              ffs.DefaultFileSystem(),
+				DisableKubeVersionAutoDetection: true,
+				Env:                             "default",
+				Logger:                          zap.NewNop().Sugar(),
+				helms: map[helmKey]helmexec.Interface{
+					createHelmKey("helm", ""): helm,
+				},
+				valsRuntime: valsRuntime,
+				Selectors:   []string{"name=app"},
+			}, map[string]string{"/path/to/helmfile.yaml": `
+releases:
+- name: disabled
+  chart: incubator/raw
+  installed: false
+- name: not-selected
+  chart: incubator/raw
+  needs:
+  - disabled
+- name: app
+  chart: incubator/raw
+  needs:
+  - disabled
+`})
+
+			err = run(app, applyConfig{
+				concurrency:              1,
+				logger:                   app.Logger,
+				skipNeeds:                true,
+				enforceNeedsAreInstalled: true,
+			})
+			require.ErrorContains(t, err, "Release app has a transitive dependency disabled marked as installed=false")
+			require.Empty(t, helm.Releases)
+			require.Empty(t, helm.Deleted)
+		})
+	}
+}
