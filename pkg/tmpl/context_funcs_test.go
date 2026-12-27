@@ -612,6 +612,9 @@ func TestExecInput(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			// Compare the lengths first, so that a wrong output is reported in one
+			// line rather than as a diff of the whole input.
+			require.Equal(t, len(tt.want), len(output))
 			require.Equal(t, tt.want, output)
 		})
 	}
