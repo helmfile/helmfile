@@ -4767,11 +4767,64 @@ releases:
 
 			var printErr error
 			out, err := testutil.CaptureStdout(func() {
-				printErr = app.PrintState(embedValuesConfigImpl{configImpl{skipCharts: tt.skipCharts}})
+				printErr = app.PrintState(embedValuesConfigImpl{skipCharts: tt.skipCharts})
 			})
 			require.NoError(t, err)
 			require.ErrorContains(t, printErr, `matching "missing.yaml" does not exist`)
 			assert.Empty(t, out)
+		})
+	}
+}
+
+func TestPrint_EmbedValues(t *testing.T) {
+	tests := []struct {
+		name       string
+		skipCharts bool
+	}{
+		{
+			name: "charts are prepared by default",
+		},
+		{
+			name:       "skip-charts prints the state without pulling charts",
+			skipCharts: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]string{
+				"/path/to/helmfile.yaml": `
+releases:
+- name: myrelease1
+  chart: mychart1
+  values:
+  - values.yaml
+  secrets:
+  - secrets.yaml
+`,
+				"/path/to/values.yaml":  "replicas: 2\n",
+				"/path/to/secrets.yaml": "password: hunter2\n",
+			}
+			app := appWithFs(&App{
+				OverrideHelmBinary:              DefaultHelmBinary,
+				OverrideKubeContext:             "default",
+				DisableKubeVersionAutoDetection: true,
+				Env:                             "default",
+				Logger:                          newAppTestLogger(),
+			}, files)
+
+			expectNoCallsToHelm(app)
+
+			var printErr error
+			out, err := testutil.CaptureStdout(func() {
+				printErr = app.PrintState(embedValuesConfigImpl{skipCharts: tt.skipCharts})
+			})
+			require.NoError(t, err)
+			require.NoError(t, printErr)
+			assert.Contains(t, out, "name: myrelease1")
+			assert.Contains(t, out, "replicas: 2", "expected the values file to be embedded")
+			assert.Contains(t, out, "password: hunter2", "expected the secrets file to be embedded")
+			assert.NotContains(t, out, "values.yaml")
+			assert.NotContains(t, out, "secrets.yaml")
 		})
 	}
 }
