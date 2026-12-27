@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -13,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
-
-	"golang.org/x/sync/errgroup"
 
 	"github.com/helmfile/helmfile/pkg/envvar"
 	"github.com/helmfile/helmfile/pkg/helmexec"
@@ -141,54 +138,16 @@ func (c *Context) EnvExec(envs map[string]any, command string, args []any, input
 		}
 	}
 
-	g := errgroup.Group{}
-
 	if len(input) > 0 {
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return "", err
-		}
-
-		g.Go(func() error {
-			defer func() {
-				_ = stdin.Close()
-			}()
-
-			size := len(input)
-
-			i := 0
-
-			for {
-				n, err := io.WriteString(stdin, input[i:])
-				if err != nil {
-					return fmt.Errorf("failed while writing %d bytes to stdin of \"%s\": %v", len(input), command, err)
-				}
-
-				i += n
-
-				if i == size {
-					return nil
-				}
-			}
-		})
+		// Let os/exec feed stdin: unlike a hand-written copy into StdinPipe, it
+		// does not fail when the command exits without reading all of its input.
+		cmd.Stdin = strings.NewReader(input)
 	}
 
-	var bytes []byte
-
-	g.Go(func() error {
-		// We use CombinedOutput to produce helpful error messages
-		// See https://github.com/roboll/helmfile/issues/1158
-		bs, err := helmexec.Output(context.Background(), cmd, false)
-		if err != nil {
-			return err
-		}
-
-		bytes = bs
-
-		return nil
-	})
-
-	if err := g.Wait(); err != nil {
+	// Output adds the stderr of a failed command to its error message.
+	// See https://github.com/roboll/helmfile/issues/1158
+	bytes, err := helmexec.Output(context.Background(), cmd, false)
+	if err != nil {
 		return "", err
 	}
 
