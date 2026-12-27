@@ -78,6 +78,14 @@ func (r *Run) prepareChartsIfNeeded(helmfileCommand string, dir string, concurre
 	return releaseToChart, failedReleases, nil
 }
 
+// WithPreparedCharts prepares the charts of the selected releases (syncing the
+// repositories as needed), calls f, and finally triggers the global cleanup event.
+//
+// The returned error only covers chart preparation and cleanup: when the
+// preparation fails, f is not called. The errors returned by f are not returned;
+// only the first one is passed to the cleanup event as the error so far. f must
+// therefore hand its errors to its caller itself, for example by assigning them
+// to a variable of the enclosing function, as the commands in app.go do.
 func (r *Run) WithPreparedCharts(helmfileCommand string, opts state.ChartPrepareOptions, f func() []error) error {
 	if r.ReleaseToChart != nil {
 		return fmt.Errorf("Run.WithPreparedCharts can be called only once")

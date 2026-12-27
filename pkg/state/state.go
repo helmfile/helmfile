@@ -6252,7 +6252,9 @@ func (st *HelmState) ToYaml() (string, error) {
 	}
 }
 
-func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, missingFileHandler *string, pathPrefix string) ([]any, error) {
+// LoadYAMLForEmbedding loads the given values or secrets entries of a release so that `helmfile build --embed-values`
+// can embed them into its output. tpe is "values" or "secrets" and is only used in error and log messages.
+func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, missingFileHandler *string, tpe, pathPrefix string) ([]any, error) {
 	var result []any
 
 	for _, v := range entries {
@@ -6260,7 +6262,7 @@ func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, m
 		case string:
 			var values map[string]any
 
-			paths, skip, err := st.storage().resolveFile(missingFileHandler, "values", pathPrefix+t, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
+			paths, skip, err := st.storage().resolveFile(missingFileHandler, tpe, pathPrefix+t, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
 			if err != nil {
 				return nil, err
 			}
@@ -6275,7 +6277,7 @@ func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, m
 
 			yamlBytes, err := st.RenderReleaseValuesFileToBytes(release, yamlOrTemplatePath)
 			if err != nil {
-				return nil, fmt.Errorf("failed to render values files \"%s\": %v", t, err)
+				return nil, fmt.Errorf("failed to render %s files %q: %w", tpe, t, err)
 			}
 
 			if err := yaml.Unmarshal(yamlBytes, &values); err != nil {
