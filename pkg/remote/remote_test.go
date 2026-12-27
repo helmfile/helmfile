@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -574,6 +575,45 @@ func TestRemote_S3VhostUrlErrorCleansCache(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("expected getter called twice (partial cache must not be reused), got %d", calls)
+	}
+}
+
+// TestRemote_S3VhostUrlSameDirectory verifies that two s3:: objects that share
+// a directory, and so a cache directory, are each downloaded.
+func TestRemote_S3VhostUrlSameDirectory(t *testing.T) {
+	calls := 0
+	get := func(wd, src, dst string) error {
+		calls++
+		// Mimic S3Getter.Get, which writes the one object it downloads into dst.
+		if err := os.MkdirAll(dst, 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, path.Base(src)), []byte("foo: bar"), 0o600)
+	}
+
+	getter := &testGetter{get: get}
+	remote := &Remote{
+		Logger:     helmexec.NewLogger(io.Discard, "debug"),
+		Home:       t.TempDir(),
+		Getter:     getter,
+		S3Getter:   getter,
+		HttpGetter: getter,
+		fs:         filesystem.DefaultFileSystem(),
+	}
+
+	base := "s3::https://test-helmfile.s3.eu-north-1.amazonaws.com/test/"
+	for _, name := range []string{"a.yaml", "b.yaml", "a.yaml"} {
+		file, err := remote.Locate(base + name)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, err := os.Stat(file); err != nil {
+			t.Errorf("%s was not downloaded: %v", name, err)
+		}
+	}
+
+	if calls != 2 {
+		t.Errorf("expected one download per object, got %d", calls)
 	}
 }
 

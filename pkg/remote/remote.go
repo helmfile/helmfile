@@ -369,7 +369,12 @@ func (r *Remote) Fetch(path string, cacheDirOpt ...string) (string, error) {
 			return "", fmt.Errorf("%s is not a directory. Please remove it so that helmfile can use it for dependency caching", cacheDirPath)
 		}
 
-		if u.Getter == "normal" {
+		// A forced s3:: source without a selector names a single object, so
+		// another object from the same directory does not make it cached. An
+		// archive is extracted and not kept, so only its directory can be checked.
+		singleObject := u.Getter == "s3" && !u.HasSelector && decompressorForFile(file) == nil
+
+		if u.Getter == "normal" || singleObject {
 			cachedFilePath := filepath.Join(cacheDirPath, file)
 			ok, err := r.fs.FileExists(cachedFilePath)
 			if err == nil && ok {
