@@ -28,6 +28,8 @@ type unresolvedChartDependency struct {
 	// ChartName identifies the dependant chart. In Helmfile, ChartName for `chart: stable/envoy` would be just `envoy`.
 	// It can't be collided with other charts referenced in the same helmfile spec.
 	// That is, collocating `chart: incubator/foo` and `chart: stable/foo` isn't allowed. Name them differently for a work-around.
+	// Charts from different repositories may nevertheless be recorded under the same name in the lock file, e.g. OCI charts
+	// with the same last path segment; such entries are told apart by their repository (see ResolvedDependencies.getLocked).
 	ChartName string `yaml:"name"`
 	// Repository contains the URL for the helm chart repository that hosts the chart identified by ChartName
 	Repository string `yaml:"repository"`
@@ -43,6 +45,8 @@ type ResolvedChartDependency struct {
 	// ChartName identifies the dependant chart. In Helmfile, ChartName for `chart: stable/envoy` would be just `envoy`.
 	// It can't be collided with other charts referenced in the same helmfile spec.
 	// That is, collocating `chart: incubator/foo` and `chart: stable/foo` isn't allowed. Name them differently for a work-around.
+	// Charts from different repositories may nevertheless be recorded under the same name in the lock file, e.g. OCI charts
+	// with the same last path segment; such entries are told apart by their repository (see ResolvedDependencies.getLocked).
 	ChartName string `yaml:"name"`
 	// Repository contains the URL for the helm chart repository that hosts the chart identified by ChartName
 	Repository string `yaml:"repository"`
@@ -167,11 +171,16 @@ type lockedChart struct {
 // there are none, e.g. because the repository URL has changed since the lock file was written. Entries that belong to
 // another known dependency are left out then, unless they are locked at the very version that is asked for.
 func (d *ResolvedDependencies) getLocked(candidates []lockedChart, versionConstraint string, known *UnresolvedDependencies) (string, error) {
+	// Callers always pass at least one candidate, so this is a guard only.
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("no lock file entry found for the chart, running \"helmfile deps\" may resolve the issue")
+	}
+
 	for _, c := range candidates {
 		own := d.filter(c.name, func(dep ResolvedChartDependency) bool {
 			return dep.Repository == c.repository
 		})
-		if len(own.deps) > 0 {
+		if _, ok := own.deps[c.name]; ok {
 			return own.Get(c.name, versionConstraint)
 		}
 	}
@@ -181,10 +190,11 @@ func (d *ResolvedDependencies) getLocked(candidates []lockedChart, versionConstr
 		err error
 	)
 	for _, c := range candidates {
-		free := d.filter(c.name, func(dep ResolvedChartDependency) bool {
+		// The version constraint is compared as written on purpose: "1.4.0" equals a locked 1.4.0, whereas `v1.4.0` or `~1.4.0` does not.
+		unclaimed := d.filter(c.name, func(dep ResolvedChartDependency) bool {
 			return dep.Version == versionConstraint || !known.contains(dep)
 		})
-		if ver, err = free.Get(c.name, versionConstraint); err == nil {
+		if ver, err = unclaimed.Get(c.name, versionConstraint); err == nil {
 			break
 		}
 	}

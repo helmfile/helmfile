@@ -3969,7 +3969,7 @@ func TestHelmState_ResolveDeps_SameChartNameInDifferentRepositories(t *testing.T
 		// unselected are the releases that a selector has removed from releases
 		unselected []ReleaseSpec
 		want       []string
-		wantErr    bool
+		wantErr    string
 	}{
 		{
 			name: "oci and http repositories",
@@ -4036,7 +4036,7 @@ func TestHelmState_ResolveDeps_SameChartNameInDifferentRepositories(t *testing.T
 				{ChartName: "app", Repository: "https://b.example.com/charts", Version: "9.0.0"},
 			},
 			releases: []ReleaseSpec{{Name: "a", Chart: "oci/a/app", Version: ">=2.0.0"}},
-			wantErr:  true,
+			wantErr:  "no resolved dependency found for \"app\"",
 		},
 		{
 			name: "release added since the lock file was written",
@@ -4047,7 +4047,7 @@ func TestHelmState_ResolveDeps_SameChartNameInDifferentRepositories(t *testing.T
 				{Name: "a", Chart: "oci/a/app"},
 				{Name: "b", Chart: "oci/b/app"},
 			},
-			wantErr: true,
+			wantErr: "no resolved dependency found for \"b/app\"",
 		},
 		{
 			name: "only the release added since the lock file was written is selected",
@@ -4056,7 +4056,7 @@ func TestHelmState_ResolveDeps_SameChartNameInDifferentRepositories(t *testing.T
 			},
 			releases:   []ReleaseSpec{{Name: "b", Chart: "oci/b/app"}},
 			unselected: []ReleaseSpec{{Name: "a", Chart: "oci/a/app"}},
-			wantErr:    true,
+			wantErr:    "no resolved dependency found for \"b/app\"",
 		},
 		{
 			name: "release added since an old lock file with the full oci path was written",
@@ -4067,7 +4067,7 @@ func TestHelmState_ResolveDeps_SameChartNameInDifferentRepositories(t *testing.T
 				{Name: "a", Chart: "oci/a/app"},
 				{Name: "mirror", Chart: "oci-mirror/a/app"},
 			},
-			wantErr: true,
+			wantErr: "no resolved dependency found for \"a/app\"",
 		},
 		{
 			name: "release added with the exact version locked for another repository",
@@ -4114,8 +4114,8 @@ func TestHelmState_ResolveDeps_SameChartNameInDifferentRepositories(t *testing.T
 			state = injectFs(state, fs)
 
 			resolved, err := state.ResolveDeps()
-			if tt.wantErr {
-				require.Error(t, err)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
 				return
 			}
 			require.NoError(t, err)

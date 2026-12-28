@@ -26,6 +26,7 @@
 - An HTTP remote file whose download fails partway is no longer left in the cache; the next run used to take the truncated file as complete
 - Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the top-level `values`; the `helmfiles` path) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
 - Fix go-getter remote sources without an `@` selector, e.g. `git::https://git.company.org/helmfiles/global/azure.yaml?ref=master`, failing to download because the host and the path were joined without a `/` (#2973)
+- Fix a release without an exact version getting the version of another repository's chart of the same name from `helmfile.lock`, e.g. `oci/a/app` and `oci/b/app`, which are both recorded as `app`. The entry of the chart's own repository is now used; when the lock file has none, e.g. because the repository URL changed, entries that belong to another release's chart are skipped unless they are locked at exactly the version the release asks for, and the usual `no resolved dependency found …` error is reported (#3003)
 
 ### Dependencies
 
