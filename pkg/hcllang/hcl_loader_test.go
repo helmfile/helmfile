@@ -596,3 +596,18 @@ func TestHCL_NoValues(t *testing.T) {
 		})
 	}
 }
+
+// TestHCL_convertToGo_NoValuesObject tests that converting a map without the values
+// object returns an error instead of panicking inside go-cty
+func TestHCL_convertToGo_NoValuesObject(t *testing.T) {
+	l := newHCLLoader()
+
+	actual, err := l.convertToGo(map[string]cty.Value{})
+
+	if actual != nil {
+		t.Errorf("Expected nil map, got %v", actual)
+	}
+	if err == nil || err.Error() != `no "hv" object to convert` {
+		t.Errorf("Expected error about the missing values object, got %v", err)
+	}
+}

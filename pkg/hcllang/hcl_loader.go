@@ -511,7 +511,11 @@ func (hl *HCLLoader) convertToGo(src map[string]cty.Value) (map[string]any, erro
 	// All of this, in our context, can go away because of the CTY capability to dump a cty.Value as Json
 	// The Json document outputs 2 keys : "type" and "value" which describe the mapping between the two
 	// We only care about the value
-	b, err := json.Marshal(src[valuesAccessorPrefix], cty.DynamicPseudoType)
+	v, ok := src[valuesAccessorPrefix]
+	if !ok {
+		return nil, fmt.Errorf("no %q object to convert", valuesAccessorPrefix)
+	}
+	b, err := json.Marshal(v, cty.DynamicPseudoType)
 	if err != nil {
 		return nil, fmt.Errorf("could not marshal cty value : %s", err.Error())
 	}
