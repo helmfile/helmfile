@@ -26,6 +26,7 @@
 - An HTTP remote file whose download fails partway is no longer left in the cache; the next run used to take the truncated file as complete
 - Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the top-level `values`; the `helmfiles` path) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
 - Fix go-getter remote sources without an `@` selector, e.g. `git::https://git.company.org/helmfiles/global/azure.yaml?ref=master`, failing to download because the host and the path were joined without a `/` (#2973)
+- Fix `helmfile sync` and `helmfile apply` hanging until interrupted when a release with `updateStrategy: reinstallIfForbidden` failed to uninstall, or its `preuninstall`/`postuninstall` hook failed: the run's result mutex was never released, so every later release blocked forever. The remaining releases are now processed and the failure is reported (#3002)
 
 ### Dependencies
 

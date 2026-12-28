@@ -3068,6 +3068,7 @@ func TestHelmState_SyncReleasesContinuesAfterFailedReinstall(t *testing.T) {
 			select {
 			case errs := <-done:
 				require.Len(t, errs, 1)
+				require.ErrorContains(t, errs[0], "failed processing release "+tt.release.Name)
 			case <-time.After(10 * time.Second):
 				t.Fatal("SyncReleases() did not return after a failed reinstall")
 			}
