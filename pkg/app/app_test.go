@@ -4716,6 +4716,119 @@ dependencies:
 	}
 }
 
+type embedValuesConfigImpl struct {
+	configImpl
+}
+
+func (c embedValuesConfigImpl) EmbedValues() bool {
+	return true
+}
+
+func TestPrint_EmbedValuesMissingFile(t *testing.T) {
+	tests := []struct {
+		name       string
+		skipCharts bool
+		key        string
+	}{
+		{
+			name: "values",
+			key:  "values",
+		},
+		{
+			name: "secrets",
+			key:  "secrets",
+		},
+		{
+			name:       "values with skip-charts",
+			skipCharts: true,
+			key:        "values",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]string{
+				"/path/to/helmfile.yaml": `
+releases:
+- name: myrelease1
+  chart: mychart1
+  ` + tt.key + `:
+  - missing.yaml
+`,
+			}
+			app := appWithFs(&App{
+				OverrideHelmBinary:              DefaultHelmBinary,
+				OverrideKubeContext:             "default",
+				DisableKubeVersionAutoDetection: true,
+				Env:                             "default",
+				Logger:                          newAppTestLogger(),
+			}, files)
+
+			expectNoCallsToHelm(app)
+
+			var printErr error
+			out, err := testutil.CaptureStdout(func() {
+				printErr = app.PrintState(embedValuesConfigImpl{skipCharts: tt.skipCharts})
+			})
+			require.NoError(t, err)
+			require.ErrorContains(t, printErr, tt.key+` file matching "missing.yaml" does not exist`)
+			assert.Empty(t, out)
+		})
+	}
+}
+
+func TestPrint_EmbedValues(t *testing.T) {
+	tests := []struct {
+		name       string
+		skipCharts bool
+	}{
+		{
+			name: "charts are prepared by default",
+		},
+		{
+			name:       "skip-charts prints the state without pulling charts",
+			skipCharts: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]string{
+				"/path/to/helmfile.yaml": `
+releases:
+- name: myrelease1
+  chart: mychart1
+  values:
+  - values.yaml
+  secrets:
+  - secrets.yaml
+`,
+				"/path/to/values.yaml":  "replicas: 2\n",
+				"/path/to/secrets.yaml": "password: hunter2\n",
+			}
+			app := appWithFs(&App{
+				OverrideHelmBinary:              DefaultHelmBinary,
+				OverrideKubeContext:             "default",
+				DisableKubeVersionAutoDetection: true,
+				Env:                             "default",
+				Logger:                          newAppTestLogger(),
+			}, files)
+
+			expectNoCallsToHelm(app)
+
+			var printErr error
+			out, err := testutil.CaptureStdout(func() {
+				printErr = app.PrintState(embedValuesConfigImpl{skipCharts: tt.skipCharts})
+			})
+			require.NoError(t, err)
+			require.NoError(t, printErr)
+			assert.Contains(t, out, "name: myrelease1")
+			assert.Contains(t, out, "replicas: 2", "expected the values file to be embedded")
+			assert.Contains(t, out, "password: hunter2", "expected the secrets file to be embedded")
+			assert.NotContains(t, out, "values.yaml")
+			assert.NotContains(t, out, "secrets.yaml")
+		})
+	}
+}
+
 func TestPrint_MultiStateFile(t *testing.T) {
 	files := map[string]string{
 		"/path/to/helmfile.d/first.yaml": `

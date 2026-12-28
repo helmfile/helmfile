@@ -1044,6 +1044,61 @@ dependencies:
 	}, c.Opts.AdhocChartDependencies)
 }
 
+func TestPrepareChartify_LocalDependencyPath(t *testing.T) {
+	basePath := t.TempDir()
+	outsideDir := t.TempDir()
+	for _, dir := range []string{basePath, outsideDir} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "charts", "child"), 0o755))
+	}
+
+	tests := []struct {
+		name  string
+		chart string
+		want  string
+	}{
+		{
+			name:  "relative path",
+			chart: "./charts/child",
+			want:  filepath.Join(basePath, "charts", "child"),
+		},
+		{
+			name:  "absolute path in the helmfile directory",
+			chart: filepath.Join(basePath, "charts", "child"),
+			want:  filepath.Join(basePath, "charts", "child"),
+		},
+		{
+			name:  "absolute path outside the helmfile directory",
+			chart: filepath.Join(outsideDir, "charts", "child"),
+			want:  filepath.Join(outsideDir, "charts", "child"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := ReleaseSpec{
+				Name:         "foo",
+				Chart:        "stable/foo",
+				Dependencies: []Dependency{{Chart: tt.chart}},
+			}
+
+			st := &HelmState{
+				basePath:       basePath,
+				fs:             filesystem.DefaultFileSystem(),
+				logger:         logger,
+				valsRuntime:    valsRuntime,
+				RenderedValues: map[string]any{},
+			}
+
+			c, clean, err := st.PrepareChartify(testutil.NewVersionHelmExec("3.15.0"), &release, release.Chart, 0)
+			require.NoError(t, err)
+			t.Cleanup(clean)
+
+			require.Len(t, c.Opts.AdhocChartDependencies, 1)
+			require.Equal(t, tt.want, c.Opts.AdhocChartDependencies[0].Chart)
+		})
+	}
+}
+
 func TestPrepareChartify_SetAndSetStringValues(t *testing.T) {
 	var release ReleaseSpec
 	require.NoError(t, yaml.Unmarshal([]byte(`name: foo

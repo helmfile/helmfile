@@ -2136,6 +2136,34 @@ func appendTemplateArg(templateArgs, arg string) string {
 	return templateArgs + " " + arg
 }
 
+// resolveLocalChart is normalizeChart that also finds a local chart written
+// without "./", such as "charts/foo", which reads like "repo/chart". It is local
+// if that directory next to the state file has a Chart.yaml or kustomization.yaml
+// and no repository "charts" is declared. The working directory cannot tell, as
+// it is another one when helmfile.d holds several files.
+func (st *HelmState) resolveLocalChart(chart string) string {
+	if _, _, ok := resolveRemoteChart(chart); !ok {
+		return normalizeChart(st.basePath, chart)
+	}
+	// A chart of a repository listed in `repositories:` is never taken for a local one.
+	if repo, _ := st.GetRepositoryAndNameFromChartName(chart); repo != nil {
+		return normalizeChart(st.basePath, chart)
+	}
+	if dir := filepath.Join(st.basePath, chart); st.isChartDirectory(dir) {
+		return dir
+	}
+
+	return normalizeChart(st.basePath, chart)
+}
+
+// isChartDirectory reports whether dir is a helm chart or a kustomization, the
+// two layouts chartify builds into a chart. Any other directory may just share
+// the name of a remote chart, like "charts/foo" for the repository "charts".
+func (st *HelmState) isChartDirectory(dir string) bool {
+	return st.fs.FileExistsAt(filepath.Join(dir, "Chart.yaml")) ||
+		st.fs.FileExistsAt(filepath.Join(dir, "kustomization.yaml"))
+}
+
 // processLocalChart handles local chart processing
 func (st *HelmState) processLocalChart(normalizedChart, dir string, release *ReleaseSpec, helmfileCommand string, opts ChartPrepareOptions, isLocal bool) (string, error) {
 	chartPath := normalizedChart
@@ -2293,7 +2321,7 @@ func (st *HelmState) prepareChartForRelease(release *ReleaseSpec, helm helmexec.
 		}
 	}
 
-	isLocal := st.fs.DirectoryExistsAt(normalizeChart(st.basePath, chartName))
+	isLocal := st.fs.DirectoryExistsAt(st.resolveLocalChart(chartName))
 
 	chartification, clean, err := st.PrepareChartify(helm, release, chartPath, workerIndex)
 
@@ -2323,13 +2351,13 @@ func (st *HelmState) prepareChartForRelease(release *ReleaseSpec, helm helmexec.
 		// When using transformers with local charts like "../chart", the chartify process
 		// needs an absolute path, otherwise it tries "helm pull ../chart" which fails
 		if isLocal {
-			chartPath = normalizeChart(st.basePath, chartPath)
+			chartPath = st.resolveLocalChart(chartPath)
 		}
 		chartPath, buildDeps, err = st.processChartification(chartification, release, chartPath, opts, skipDeps, helmfileCommand)
 		if err != nil {
 			return &chartPrepareResult{err: err}
 		}
-	} else if normalizedChart := normalizeChart(st.basePath, chartPath); st.fs.DirectoryExistsAt(normalizedChart) {
+	} else if normalizedChart := st.resolveLocalChart(chartPath); st.fs.DirectoryExistsAt(normalizedChart) {
 		chartPath, err = st.processLocalChart(normalizedChart, dir, release, helmfileCommand, opts, isLocal)
 		if err != nil {
 			return &chartPrepareResult{err: err}
@@ -2983,6 +3011,11 @@ func (st *HelmState) LintReleases(helm helmexec.Interface, additionalValues []st
 
 		if err != nil {
 			errs = append(errs, err)
+		}
+		// helm lint renders the templates, so give it the kubeVersion that helm template gets.
+		// It is not part of flagsForLint, which helm unittest shares.
+		if kubeVersion := st.getKubeVersion(&release, ""); kubeVersion != "" {
+			flags = append(flags, "--kube-version", kubeVersion)
 		}
 		for _, value := range additionalValues {
 			valfile, err := filepath.Abs(value)
@@ -3788,7 +3821,6 @@ func (st *HelmState) TestReleases(helm helmexec.Interface, cleanup bool, timeout
 		}
 
 		flags = st.appendConnectionFlags(flags, &release)
-		flags = st.appendChartDownloadFlags(flags, &release)
 
 		testContext := st.createHelmContext(&release, workerIndex)
 		testContext.Ctx = ctx
@@ -4190,14 +4222,28 @@ func (st *HelmState) UpdateDeps(helm helmexec.Interface, includeNeeds bool, incl
 	var errs []error
 
 	for _, release := range releases {
-		if !st.fs.DirectoryExistsAt(release.ChartPathOrName()) {
+		// A release without a chart is built by chartify from its dependencies.
+		// Resolving "" would point at the helmfile's own directory.
+		if release.ChartPathOrName() == "" {
+			st.logger.Debugf("skipped updating dependencies for %s as it has no chart", release.Name)
+			continue
+		}
+
+		// A local chart is relative to the helmfile, which is not the working
+		// directory when helmfile.d holds several files.
+		chart := st.resolveLocalChart(release.ChartPathOrName())
+		if !st.fs.DirectoryExistsAt(chart) {
 			st.logger.Debugf("skipped updating dependencies for remote chart %s", release.Chart)
-		} else if !st.fs.FileExistsAt(filepath.Join(release.ChartPathOrName(), "Chart.yaml")) {
+			continue
+		}
+
+		if !st.fs.FileExistsAt(filepath.Join(chart, "Chart.yaml")) {
 			st.logger.Debugf("skipped updating dependencies for %s as it does not have a Chart.yaml", release.Chart)
-		} else {
-			if err := helm.UpdateDeps(release.ChartPathOrName()); err != nil {
-				errs = append(errs, err)
-			}
+			continue
+		}
+
+		if err := helm.UpdateDeps(chart); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
@@ -6229,7 +6275,9 @@ func (st *HelmState) ToYaml() (string, error) {
 	}
 }
 
-func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, missingFileHandler *string, pathPrefix string) ([]any, error) {
+// LoadYAMLForEmbedding loads the given values or secrets entries of a release so that `helmfile build --embed-values`
+// can embed them into its output. tpe is "values" or "secrets" and is only used in error and log messages.
+func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, missingFileHandler *string, tpe, pathPrefix string) ([]any, error) {
 	var result []any
 
 	for _, v := range entries {
@@ -6237,7 +6285,7 @@ func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, m
 		case string:
 			var values map[string]any
 
-			paths, skip, err := st.storage().resolveFile(missingFileHandler, "values", pathPrefix+t, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
+			paths, skip, err := st.storage().resolveFile(missingFileHandler, tpe, pathPrefix+t, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
 			if err != nil {
 				return nil, err
 			}
@@ -6252,7 +6300,7 @@ func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, m
 
 			yamlBytes, err := st.RenderReleaseValuesFileToBytes(release, yamlOrTemplatePath)
 			if err != nil {
-				return nil, fmt.Errorf("failed to render values files \"%s\": %v", t, err)
+				return nil, fmt.Errorf("failed to render %s files %q: %w", tpe, t, err)
 			}
 
 			if err := yaml.Unmarshal(yamlBytes, &values); err != nil {

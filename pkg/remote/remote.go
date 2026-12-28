@@ -626,9 +626,7 @@ func (g *HttpGetter) Get(wd, src, dst string) error {
 	}
 
 	resp, err := http.Get(src)
-
 	if err != nil {
-		fmt.Printf("Error %v", err)
 		return err
 	}
 
@@ -638,6 +636,14 @@ func (g *HttpGetter) Get(wd, src, dst string) error {
 			g.Logger.Errorf("Error closing connection to remote data source\n%v", err)
 		}
 	}()
+
+	// The GET can fail even though the HEAD above succeeded, e.g. when rate
+	// limited. Never cache the error page as the requested file.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		safe := *u
+		safe.User, safe.RawQuery = nil, "" // either may hold a token
+		return fmt.Errorf("failed to download %s: get request got http code %d", safe.String(), resp.StatusCode)
+	}
 
 	localFile, err := os.CreateTemp(dst, "."+file+".tmp-*")
 	if err != nil {
