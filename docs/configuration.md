@@ -247,6 +247,9 @@ releases:
     # set a templated value
     - name: namespace
       value: {{ .Namespace }}
+    # set an empty string, translates to --set foo.suffix=. An entry with an omitted or null value is ignored
+    - name: foo.suffix
+      value: ""
     # will attempt to decrypt it using helm-secrets plugin
     secrets:
       - vault_secret.yaml

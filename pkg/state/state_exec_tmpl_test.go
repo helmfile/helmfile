@@ -130,10 +130,10 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				Namespace: "dev",
 				Version:   "1.5",
 				SetValuesTemplate: []SetValue{
-					{Name: "val1", Value: "{{ .Release.Name }}-val1"},
+					{Name: "val1", Value: new("{{ .Release.Name }}-val1")},
 					{Name: "val2", File: "{{ .Release.Name }}.yml"},
 					{Name: "val3", Values: []any{"{{ .Release.Name }}-val2", "{{ .Release.Name }}-val3"}},
-					{Name: "val4", Value: "{{ .Release.Chart }}-{{ .Release.ChartVersion}}"},
+					{Name: "val4", Value: new("{{ .Release.Chart }}-{{ .Release.ChartVersion}}")},
 				},
 			},
 			want: ReleaseSpec{
@@ -142,10 +142,10 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				Namespace: "dev",
 				Version:   "1.5",
 				SetValues: []SetValue{
-					{Name: "val1", Value: "test-app-val1"},
+					{Name: "val1", Value: new("test-app-val1")},
 					{Name: "val2", File: "test-app.yml"},
 					{Name: "val3", Values: []any{"test-app-val2", "test-app-val3"}},
-					{Name: "val4", Value: "test-charts/chart-1.5"},
+					{Name: "val4", Value: new("test-charts/chart-1.5")},
 				},
 			},
 		},

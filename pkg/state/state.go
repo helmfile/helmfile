@@ -689,10 +689,11 @@ type Release struct {
 
 // SetValue are the key values to set on a helm release
 type SetValue struct {
-	Name   string `yaml:"name,omitempty"`
-	Value  string `yaml:"value,omitempty"`
-	File   string `yaml:"file,omitempty"`
-	Values []any  `yaml:"values,omitempty"`
+	Name string `yaml:"name,omitempty"`
+	// Value is nil if it is omitted or null, so that an explicit empty string can be passed to helm
+	Value  *string `yaml:"value,omitempty"`
+	File   string  `yaml:"file,omitempty"`
+	Values []any   `yaml:"values,omitempty"`
 }
 
 // AffectedReleases hold the list of released that where updated, deleted, or in error
@@ -5752,11 +5753,15 @@ func (st *HelmState) namespaceAndValuesFlags(helm helmexec.Interface, release *R
 		val := []string{}
 		envValErrs := []string{}
 		for _, set := range release.EnvValues {
-			value, isSet := os.LookupEnv(set.Value)
+			var envName string
+			if set.Value != nil {
+				envName = *set.Value
+			}
+			value, isSet := os.LookupEnv(envName)
 			if isSet {
 				val = append(val, fmt.Sprintf("%s=%s", escape(set.Name), escapeValue(value)))
 			} else {
-				errMsg := fmt.Sprintf("\t%s", set.Value)
+				errMsg := fmt.Sprintf("\t%s", envName)
 				envValErrs = append(envValErrs, errMsg)
 			}
 		}
@@ -5780,8 +5785,8 @@ func (st *HelmState) setFlags(setValues []SetValue, excludeSecrets bool) ([]stri
 	var flags []string
 
 	for _, set := range setValues {
-		if set.Value != "" {
-			renderedValue, err := renderValsSecrets(st.valsEvaluator(excludeSecrets), set.Value)
+		if set.Value != nil && *set.Value != "" {
+			renderedValue, err := renderValsSecrets(st.valsEvaluator(excludeSecrets), *set.Value)
 			if err != nil {
 				return nil, err
 			}
@@ -5799,6 +5804,8 @@ func (st *HelmState) setFlags(setValues []SetValue, excludeSecrets bool) ([]stri
 			}
 			v := strings.Join(items, ",")
 			flags = append(flags, "--set", fmt.Sprintf("%s={%s}", escape(set.Name), v))
+		} else if set.Value != nil {
+			flags = append(flags, "--set", escape(set.Name)+"=")
 		}
 	}
 
@@ -5812,8 +5819,8 @@ func (st *HelmState) setStringFlags(setValues []SetValue, excludeSecrets bool) (
 	var flags []string
 
 	for _, set := range setValues {
-		if set.Value != "" {
-			renderedValue, err := renderValsSecrets(st.valsEvaluator(excludeSecrets), set.Value)
+		if set.Value != nil && *set.Value != "" {
+			renderedValue, err := renderValsSecrets(st.valsEvaluator(excludeSecrets), *set.Value)
 			if err != nil {
 				return nil, err
 			}
@@ -5829,6 +5836,8 @@ func (st *HelmState) setStringFlags(setValues []SetValue, excludeSecrets bool) (
 			}
 			v := strings.Join(items, ",")
 			flags = append(flags, "--set-string", fmt.Sprintf("%s={%s}", escape(set.Name), v))
+		} else if set.Value != nil {
+			flags = append(flags, "--set-string", escape(set.Name)+"=")
 		}
 	}
 
