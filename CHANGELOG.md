@@ -7,6 +7,7 @@
 - `helmfile sync` and `helmfile apply` now read the deployed chart version for the end-of-run summary via `helm history <release> --max 1` instead of a namespace-wide `helm list --filter ^<release>$` scan, which listed every release in the namespace after each installed release and slowed runs with many or history-heavy releases (#2915)
 - `--include-needs` now includes only the direct `needs` of the selected releases in every command. Previously `apply`, `sync`, `diff`, `template`, `lint` and `unittest` also included transitive needs (needs of needs), although the flag was documented as direct-only. Use `--include-transitive-needs` to keep including the whole dependency chain (#1003)
 - **Breaking for Go importers only:** `App.ForEachState`, `App.Wrap` (and the function it returns), `HelmState.SelectReleases`, `HelmState.GetSelectedReleases`, `HelmState.FilterReleases` and `HelmState.UpdateDeps` now take an `includeNeeds` flag before `includeTransitiveNeeds`, so that direct and transitive needs can be told apart. Code importing `github.com/helmfile/helmfile/pkg/app` or `pkg/state` must pass `includeNeeds` explicitly; pass `false` to keep the previous behavior. The CLI is unaffected beyond the `--include-needs` change above (#1003)
+- **Breaking for Go importers only:** `state.SetValue.Value` is now a `*string`, so that an explicit empty string can be told apart from an omitted or null `value:`. Code constructing `state.SetValue` literals with `Value: "x"` must use `Value: &x` or `new("x")`. The CLI is unaffected beyond the empty `value:` fix below (#3009)
 
 ### Added
 
@@ -30,6 +31,7 @@
 - Fix relative paths declared in a base helmfile (`environments` `values` and `secrets`; releases `values`, `secrets`, `chart`, `jsonPatches`, `strategicMergePatches` and `transformers`; `set` and `setString` `file`; `dependencies` `chart`; `templates`; the top-level `values`; the `helmfiles` path) being resolved from the directory of the helmfile that includes the base. They now resolve from the base's own directory, so a base pulled into a subdirectory or a remote base finds its files. Releases that set `valuesPathPrefix` keep the previous behavior (#2921, fixes #1784)
 - Fix go-getter remote sources without an `@` selector, e.g. `git::https://git.company.org/helmfiles/global/azure.yaml?ref=master`, failing to download because the host and the path were joined without a `/` (#2973)
 - Fix the `exec` and `envExec` template functions failing with `broken pipe` when the command exits without reading all of its piped input (more than 64 KiB), even when the command succeeded, and hiding the command's own error when it failed or was not found (#2997)
+- Fix `set:` and `setString:` entries with an explicit empty `value: ""`, and `setTemplate` values that render to an empty string, being silently skipped: they are passed to helm as `--set key=` / `--set-string key=`, so the key is set to an empty string instead of keeping the chart default. `write-values --output-values` and `build` likewise emit them. An omitted or null `value:` is still ignored (#3009)
 
 ### Dependencies
 

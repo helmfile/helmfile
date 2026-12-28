@@ -24,6 +24,7 @@ import (
 	"github.com/helmfile/helmfile/pkg/exectest"
 	"github.com/helmfile/helmfile/pkg/filesystem"
 	"github.com/helmfile/helmfile/pkg/helmexec"
+	"github.com/helmfile/helmfile/pkg/runtime"
 	"github.com/helmfile/helmfile/pkg/testhelper"
 	"github.com/helmfile/helmfile/pkg/yaml"
 )
@@ -7758,6 +7759,24 @@ func TestHelmState_setStringFlags(t *testing.T) {
 // An explicit empty value must reach helm like `--set key=`, also after a release is cloned,
 // while an omitted or null value is still ignored.
 func TestSetFlags_EmptyValue(t *testing.T) {
+	t.Run("with go.yaml.in/yaml/v3", func(t *testing.T) {
+		testSetFlagsEmptyValue(t, true)
+	})
+
+	t.Run("with go.yaml.in/yaml/v2", func(t *testing.T) {
+		testSetFlagsEmptyValue(t, false)
+	})
+}
+
+func testSetFlagsEmptyValue(t *testing.T, goYamlV3 bool) {
+	t.Helper()
+
+	prev := runtime.GoYamlV3
+	runtime.GoYamlV3 = goYamlV3
+	t.Cleanup(func() {
+		runtime.GoYamlV3 = prev
+	})
+
 	entries := `
 - name: empty
   value: ""

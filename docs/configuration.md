@@ -234,6 +234,9 @@ releases:
     # set a templated value
     - name: namespace
       value: {{ .Namespace }}
+    # set an empty string, translates to --set-string foo.suffix=
+    - name: foo.suffix
+      value: ""
     # `set` translates to helm's `--set key=val`, that is known to suffer from type issues like https://github.com/roboll/helmfile/issues/608
     set:
     # single value loaded from a local file, translates to --set-file foo.config=path/to/file
@@ -247,7 +250,7 @@ releases:
     # set a templated value
     - name: namespace
       value: {{ .Namespace }}
-    # set an empty string, translates to --set foo.suffix=. An entry with an omitted or null value is ignored
+    # set an empty string, translates to --set foo.suffix=; an omitted or null value is not passed to helm (an entry with file: or values: is unaffected)
     - name: foo.suffix
       value: ""
     # will attempt to decrypt it using helm-secrets plugin
