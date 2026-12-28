@@ -581,9 +581,14 @@ func TestRemote_S3VhostUrlErrorCleansCache(t *testing.T) {
 // TestRemote_S3VhostUrlSameDirectory verifies that two s3:: objects that share
 // a directory, and so a cache directory, are each downloaded.
 func TestRemote_S3VhostUrlSameDirectory(t *testing.T) {
+	home := t.TempDir()
+	wantCacheDir := filepath.Join(home, "https_test-helmfile_s3_eu-north-1_amazonaws_com_test")
+
 	calls := 0
+	var dsts []string
 	get := func(wd, src, dst string) error {
 		calls++
+		dsts = append(dsts, dst)
 		// Mimic S3Getter.Get, which writes the one object it downloads into dst.
 		if err := os.MkdirAll(dst, 0o700); err != nil {
 			return err
@@ -594,7 +599,7 @@ func TestRemote_S3VhostUrlSameDirectory(t *testing.T) {
 	getter := &testGetter{get: get}
 	remote := &Remote{
 		Logger:     helmexec.NewLogger(io.Discard, "debug"),
-		Home:       t.TempDir(),
+		Home:       home,
 		Getter:     getter,
 		S3Getter:   getter,
 		HttpGetter: getter,
@@ -614,6 +619,13 @@ func TestRemote_S3VhostUrlSameDirectory(t *testing.T) {
 
 	if calls != 2 {
 		t.Errorf("expected one download per object, got %d", calls)
+	}
+	// The cache directory left behind by the first download is what used to
+	// pass as a cache hit for the second object, so both must target it.
+	for _, dst := range dsts {
+		if dst != wantCacheDir {
+			t.Errorf("getter dst = %q, want %q", dst, wantCacheDir)
+		}
 	}
 }
 
