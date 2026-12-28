@@ -2142,6 +2142,17 @@ func checkNeedsAreInstalled(st *state.HelmState, releases []state.ReleaseSpec) e
 	return nil
 }
 
+// enforceNeedsAreInstalled fails the command when the option is set and one of the releases to install
+// needs, directly or not, a release of the planned set marked as installed: false.
+func enforceNeedsAreInstalled(c DAGConfig, st *state.HelmState, releases, planned []state.ReleaseSpec) error {
+	if !c.EnforceNeedsAreInstalled() {
+		return nil
+	}
+	// Resolve needs against the planned, ID-deduplicated set of releases, as withNeeds does.
+	st.Releases = planned
+	return checkNeedsAreInstalled(st, releases)
+}
+
 func (a *App) apply(r *Run, c ApplyConfigProvider) (bool, bool, []error) {
 	st := r.state
 	helm := r.helm
@@ -2157,11 +2168,8 @@ func (a *App) apply(r *Run, c ApplyConfigProvider) (bool, bool, []error) {
 		return false, false, nil
 	}
 
-	if c.EnforceNeedsAreInstalled() {
-		st.Releases = selectedAndNeededReleases
-		if err := checkNeedsAreInstalled(st, releasesWithNeeds); err != nil {
-			return false, false, []error{err}
-		}
+	if err := enforceNeedsAreInstalled(c, st, releasesWithNeeds, selectedAndNeededReleases); err != nil {
+		return false, false, []error{err}
 	}
 
 	// Do build deps and prepare only on selected releases so that we won't waste time
@@ -2647,11 +2655,8 @@ func (a *App) SyncState(r *Run, c SyncConfigProvider) (bool, bool, []error) {
 		return false, false, nil
 	}
 
-	if c.EnforceNeedsAreInstalled() {
-		st.Releases = selectedAndNeededReleases
-		if err := checkNeedsAreInstalled(st, releasesWithNeeds); err != nil {
-			return false, false, []error{err}
-		}
+	if err := enforceNeedsAreInstalled(c, st, releasesWithNeeds, selectedAndNeededReleases); err != nil {
+		return false, false, []error{err}
 	}
 
 	// Do build deps and prepare only on selected releases so that we won't waste time
