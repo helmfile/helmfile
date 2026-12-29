@@ -69,6 +69,7 @@ When using selectors/labels, `needs` are ignored by default. This behaviour can 
 | `--skip-needs` | `true` | `needs` are ignored (default behavior).  |
 | `--include-needs` | `false` | The direct `needs` of the selected release(s) will be included. |
 | `--include-transitive-needs` | `false` | The direct and transitive `needs` of the selected release(s) will be included. |
+| `--enforce-needs-are-installed` | `false` | `apply`, `sync`, `template`, `diff` and `doctor` fail, before any release is rendered, installed, upgraded or deleted, when a release to install needs, directly or transitively, a release marked `installed: false`. |
 
 Let's look at an example to illustrate how the different parameters work:
 
