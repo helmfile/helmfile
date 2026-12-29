@@ -114,7 +114,8 @@ func NewGlobalImpl(opts *GlobalOptions) *GlobalImpl {
 
 // Setset sets the set
 func (g *GlobalImpl) SetSet(set map[string]any) {
-	g.set = maputil.MergeMaps(g.set, set)
+	g.set = maputil.MergeMaps(g.set, set,
+		maputil.MergeOptions{ArrayStrategy: maputil.ArrayMergeStrategyMerge})
 }
 
 // HelmBinary returns the path to the Helm binary.

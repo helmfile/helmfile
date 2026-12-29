@@ -310,14 +310,15 @@ func TestNewCLIConfigImplStateValuesSetString(t *testing.T) {
 
 func TestNewCLIConfigImplBothSetFlags(t *testing.T) {
 	g := NewGlobalImpl(&GlobalOptions{
-		StateValuesSet:       []string{"count=2"},
-		StateValuesSetString: []string{"imageTag=1.23.3"},
+		StateValuesSet:       []string{"count=2", "apps[0].replicas=2"},
+		StateValuesSetString: []string{"imageTag=1.23.3", "apps[0].tag=123", "apps[0].replicas=1"},
 	})
 	require.NoError(t, NewCLIConfigImpl(g))
 
 	want := map[string]any{
 		"count":    int64(2),
 		"imageTag": "1.23.3",
+		"apps":     []any{map[string]any{"tag": "123", "replicas": int64(2)}},
 	}
 	assert.Equal(t, want, g.StateValuesSet())
 }
