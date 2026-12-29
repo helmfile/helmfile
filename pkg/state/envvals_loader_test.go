@@ -557,3 +557,20 @@ func TestEnvValsLoad_InvalidStrategy_Errors(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvValsLoad_HCLWithoutValues(t *testing.T) {
+	l := newLoader()
+
+	actual, err := l.LoadEnvironmentValues(nil, []any{"testdata/values.5.yaml", "testdata/values.11.hcl"}, nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expected := map[string]any{
+		"affinity": map[string]any{},
+	}
+
+	if diff := cmp.Diff(expected, actual); diff != "" {
+		t.Error(diff)
+	}
+}
