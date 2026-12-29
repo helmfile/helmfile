@@ -352,6 +352,41 @@ releases:
 		})
 	})
 
+	t.Run("destroy duplicate release once with selector", func(t *testing.T) {
+		check(t, testcase{
+			files: map[string]string{
+				"/path/to/helmfile.yaml": `
+releases:
+- name: db
+  chart: ./chart
+  labels:
+    env: dev
+- name: db
+  chart: ./chart
+  labels:
+    env: test
+- name: api
+  chart: ./chart
+  labels:
+    env: prod
+  deleteWait: true
+  needs:
+  - db
+- name: api
+  chart: ./chart
+  labels:
+    env: dev
+`,
+			},
+			selectors: []string{"env=prod"},
+			lists: map[exectest.ListKey]helmexec.HelmReleaseOutput{
+				{Filter: "^api$", Flags: listFlags("", "default")}: {Chart: "chart-3.1.0", Status: "deployed"},
+			},
+			concurrency: 1,
+			deleted:     []exectest.Release{{Name: "api", Flags: []string{"--kube-context", "default", "--wait"}}},
+		})
+	})
+
 	t.Run("destroy installed but disabled release", func(t *testing.T) {
 		check(t, testcase{
 			files: filesForTwoReleases,
