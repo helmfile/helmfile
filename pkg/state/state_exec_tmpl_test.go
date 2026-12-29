@@ -130,10 +130,10 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				Namespace: "dev",
 				Version:   "1.5",
 				SetValuesTemplate: []SetValue{
-					{Name: "val1", Value: "{{ .Release.Name }}-val1"},
+					{Name: "val1", Value: new("{{ .Release.Name }}-val1")},
 					{Name: "val2", File: "{{ .Release.Name }}.yml"},
 					{Name: "val3", Values: []any{"{{ .Release.Name }}-val2", "{{ .Release.Name }}-val3"}},
-					{Name: "val4", Value: "{{ .Release.Chart }}-{{ .Release.ChartVersion}}"},
+					{Name: "val4", Value: new("{{ .Release.Chart }}-{{ .Release.ChartVersion}}")},
 				},
 			},
 			want: ReleaseSpec{
@@ -142,10 +142,10 @@ func TestHelmState_executeTemplates(t *testing.T) {
 				Namespace: "dev",
 				Version:   "1.5",
 				SetValues: []SetValue{
-					{Name: "val1", Value: "test-app-val1"},
+					{Name: "val1", Value: new("test-app-val1")},
 					{Name: "val2", File: "test-app.yml"},
 					{Name: "val3", Values: []any{"test-app-val2", "test-app-val3"}},
-					{Name: "val4", Value: "test-charts/chart-1.5"},
+					{Name: "val4", Value: new("test-charts/chart-1.5")},
 				},
 			},
 		},
@@ -276,6 +276,57 @@ func TestHelmState_executeTemplates(t *testing.T) {
 			if actual.ConditionTemplate != nil {
 				t.Errorf("expected ConditionTemplate to be nil, got %q", *actual.ConditionTemplate)
 			}
+		})
+	}
+}
+
+// A setTemplate value that renders to an empty string must reach helm like `--set key=`
+// instead of being dropped, while a non-empty value is rendered as before.
+func TestHelmState_executeTemplatesSetValuesTemplateEmptyValue(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  []string
+	}{
+		{
+			name:  "value renders to an empty string",
+			value: `{{ "" }}`,
+			want:  []string{"--set", "key="},
+		},
+		{
+			name:  "value renders to a non-empty string",
+			value: `{{ .Release.Name }}-suffix`,
+			want:  []string{"--set", "key=test-app-suffix"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				fs:       &filesystem.FileSystem{Glob: func(s string) ([]string, error) { return nil, nil }},
+				basePath: ".",
+				Env:      environment.Environment{Name: "test_env"},
+				Releases: []ReleaseSpec{
+					{
+						Name:  "test-app",
+						Chart: "test-charts/chart",
+						SetValuesTemplate: []SetValue{
+							{Name: "key", Value: new(tt.value)},
+						},
+					},
+				},
+				RenderedValues: map[string]any{},
+				valsRuntime:    valsRuntime,
+			}
+
+			rendered, err := state.ExecuteTemplates()
+			require.NoError(t, err)
+			release := rendered.Releases[0]
+			require.Len(t, release.SetValues, 1)
+
+			got, err := rendered.setFlags(release.SetValues, false)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

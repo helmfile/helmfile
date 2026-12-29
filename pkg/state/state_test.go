@@ -24,6 +24,7 @@ import (
 	"github.com/helmfile/helmfile/pkg/exectest"
 	"github.com/helmfile/helmfile/pkg/filesystem"
 	"github.com/helmfile/helmfile/pkg/helmexec"
+	"github.com/helmfile/helmfile/pkg/runtime"
 	"github.com/helmfile/helmfile/pkg/testhelper"
 	"github.com/helmfile/helmfile/pkg/yaml"
 )
@@ -2459,11 +2460,11 @@ func TestHelmState_SyncReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name:  "someList",
-							Value: "a,b,c",
+							Value: new("a,b,c"),
 						},
 						{
 							Name:  "json",
-							Value: "{\"name\": \"john\"}",
+							Value: new("{\"name\": \"john\"}"),
 						},
 					},
 				},
@@ -2480,15 +2481,15 @@ func TestHelmState_SyncReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name:  "path",
-							Value: `C:\temp\new`,
+							Value: new(`C:\temp\new`),
 						},
 						{
 							Name:  "trailing",
-							Value: `trailing\`,
+							Value: new(`trailing\`),
 						},
 						{
 							Name:  "list",
-							Value: `a\,b`,
+							Value: new(`a\,b`),
 						},
 					},
 				},
@@ -2522,7 +2523,7 @@ func TestHelmState_SyncReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name:  `a\.b`,
-							Value: "v",
+							Value: new("v"),
 						},
 					},
 				},
@@ -2539,7 +2540,7 @@ func TestHelmState_SyncReleases(t *testing.T) {
 					EnvValues: []SetValue{
 						{
 							Name:  "path",
-							Value: "HELMFILE_TEST_SET_PATH",
+							Value: new("HELMFILE_TEST_SET_PATH"),
 						},
 					},
 				},
@@ -2556,7 +2557,7 @@ func TestHelmState_SyncReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name:  "foo",
-							Value: "FOO",
+							Value: new("FOO"),
 						},
 						{
 							Name: "bar",
@@ -2564,7 +2565,7 @@ func TestHelmState_SyncReleases(t *testing.T) {
 						},
 						{
 							Name:  "baz",
-							Value: "BAZ",
+							Value: new("BAZ"),
 						},
 					},
 				},
@@ -3221,11 +3222,11 @@ func TestHelmState_DiffReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name:  "someList",
-							Value: "a,b,c",
+							Value: new("a,b,c"),
 						},
 						{
 							Name:  "json",
-							Value: "{\"name\": \"john\"}",
+							Value: new("{\"name\": \"john\"}"),
 						},
 					},
 				},
@@ -3244,7 +3245,7 @@ func TestHelmState_DiffReleases(t *testing.T) {
 					SetValues: []SetValue{
 						{
 							Name:  "foo",
-							Value: "FOO",
+							Value: new("FOO"),
 						},
 						{
 							Name: "bar",
@@ -3252,7 +3253,7 @@ func TestHelmState_DiffReleases(t *testing.T) {
 						},
 						{
 							Name:  "baz",
-							Value: "BAZ",
+							Value: new("BAZ"),
 						},
 					},
 				},
@@ -7850,7 +7851,7 @@ func TestHelmState_setStringFlags(t *testing.T) {
 			setStringValues: []SetValue{
 				{
 					Name:  "key",
-					Value: "value",
+					Value: new("value"),
 				},
 			},
 			want:    []string{"--set-string", "key=value"},
@@ -7872,7 +7873,7 @@ func TestHelmState_setStringFlags(t *testing.T) {
 			setStringValues: []SetValue{
 				{
 					Name:  "key",
-					Value: `C:\temp\new`,
+					Value: new(`C:\temp\new`),
 				},
 			},
 			want:    []string{"--set-string", `key=C:\\temp\\new`},
@@ -7894,7 +7895,7 @@ func TestHelmState_setStringFlags(t *testing.T) {
 			setStringValues: []SetValue{
 				{
 					Name:  "key",
-					Value: `C:\temp\{a,b}`,
+					Value: new(`C:\temp\{a,b}`),
 				},
 			},
 			want:    []string{"--set-string", `key=C:\\temp\\\{a\,b\}`},
@@ -7905,7 +7906,7 @@ func TestHelmState_setStringFlags(t *testing.T) {
 			setStringValues: []SetValue{
 				{
 					Name:  "key",
-					Value: "ref+echo://value",
+					Value: new("ref+echo://value"),
 				},
 			},
 			want:    []string{"--set-string", "key=value"},
@@ -7929,6 +7930,54 @@ func TestHelmState_setStringFlags(t *testing.T) {
 		})
 	}
 }
+
+// An explicit empty value must reach helm like `--set key=`, also after a release is cloned,
+// while an omitted or null value is still ignored.
+func TestSetFlags_EmptyValue(t *testing.T) {
+	t.Run("with go.yaml.in/yaml/v3", func(t *testing.T) {
+		testSetFlagsEmptyValue(t, true)
+	})
+
+	t.Run("with go.yaml.in/yaml/v2", func(t *testing.T) {
+		testSetFlagsEmptyValue(t, false)
+	})
+}
+
+func testSetFlagsEmptyValue(t *testing.T, goYamlV3 bool) {
+	t.Helper()
+
+	prev := runtime.GoYamlV3
+	runtime.GoYamlV3 = goYamlV3
+	t.Cleanup(func() {
+		runtime.GoYamlV3 = prev
+	})
+
+	entries := `
+- name: empty
+  value: ""
+- name: "null"
+  value:
+- name: omitted
+- name: list
+  value: ""
+  values: [a]
+`
+	var release ReleaseSpec
+	require.NoError(t, yaml.Unmarshal([]byte("set:"+entries+"setString:"+entries), &release))
+	cloned, err := release.Clone()
+	require.NoError(t, err)
+
+	st := &HelmState{valsRuntime: valsRuntime}
+
+	got, err := st.setFlags(cloned.SetValues, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"--set", "empty=", "--set", "list={a}"}, got)
+
+	got, err = st.setStringFlags(cloned.SetStringValues, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"--set-string", "empty=", "--set-string", "list={a}"}, got)
+}
+
 func TestPrepareDiffReleases_ValueControlReleaseOverride(t *testing.T) {
 	tests := []struct {
 		flags        []string
@@ -8553,16 +8602,16 @@ func TestWriteReleasesValuesAppliesSet(t *testing.T) {
 	st.Releases = []ReleaseSpec{{
 		Name: "example",
 		SetValues: []SetValue{
-			{Name: "replicas", Value: "2"},
-			{Name: "image.tag", Value: "release-set"},
+			{Name: "replicas", Value: new("2")},
+			{Name: "image.tag", Value: new("release-set")},
 			{Name: "labels", Values: []any{"one", "two,three"}},
 			// Escaped on the way out to the flag and unescaped by Helm's parser on the way back.
-			{Name: "regex", Value: `a\.b,c{d}`},
+			{Name: "regex", Value: new(`a\.b,c{d}`)},
 			{Name: "payload", File: setFile},
 		},
 		SetStringValues: []SetValue{
-			{Name: "precision", Value: "true"},
-			{Name: "payload", Value: "ignored-string"},
+			{Name: "precision", Value: new("true")},
+			{Name: "payload", Value: new("ignored-string")},
 		},
 		Values: []any{map[string]any{
 			"replicas": 1,

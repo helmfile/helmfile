@@ -184,14 +184,14 @@ func (r ReleaseSpec) ExecuteTemplateExpressions(renderer *tmpl.FileRenderer) (*R
 				}
 				result.SetValuesTemplate[i].Name = s.String()
 			}
-			{
+			if val.Value != nil {
 				// value
-				ts := val.Value
+				ts := *val.Value
 				s, err := renderer.RenderTemplateContentToBuffer([]byte(ts))
 				if err != nil {
 					return nil, fmt.Errorf("failed executing template expressions in release \"%s\".set[%d].value = \"%s\": %v", r.Name, i, ts, err)
 				}
-				result.SetValuesTemplate[i].Value = s.String()
+				result.SetValuesTemplate[i].Value = new(s.String())
 			}
 			{
 				// file

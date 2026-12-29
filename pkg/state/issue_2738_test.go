@@ -248,8 +248,8 @@ func TestSetFlags_SecretExclusion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := st.setFlags([]SetValue{
-				{Name: "secretPassword", Value: "secretref+echo://topsecret"},
-				{Name: "plainValue", Value: "ref+echo://plainvisible"},
+				{Name: "secretPassword", Value: new("secretref+echo://topsecret")},
+				{Name: "plainValue", Value: new("ref+echo://plainvisible")},
 			}, tt.excludeSecrets)
 			require.NoError(t, err)
 			assert.Equal(t, []string{
@@ -258,8 +258,8 @@ func TestSetFlags_SecretExclusion(t *testing.T) {
 			}, got)
 
 			gotString, err := st.setStringFlags([]SetValue{
-				{Name: "secretPassword", Value: "secretref+echo://topsecret"},
-				{Name: "plainValue", Value: "ref+echo://plainvisible"},
+				{Name: "secretPassword", Value: new("secretref+echo://topsecret")},
+				{Name: "plainValue", Value: new("ref+echo://plainvisible")},
 			}, tt.excludeSecrets)
 			require.NoError(t, err)
 			assert.Equal(t, []string{

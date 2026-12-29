@@ -5133,7 +5133,7 @@ releases:
 		map[string]any{"val1": "zipkin"},
 		map[string]any{"val2": "val2"}}
 	expectedSetValues := []state.SetValue{
-		{Name: "name", Value: "val"}}
+		{Name: "name", Value: new("val")}}
 
 	app := appWithFs(&App{
 		OverrideHelmBinary:              DefaultHelmBinary,
@@ -5206,8 +5206,8 @@ releases:
 		map[string]any{"val1": "zipkin"},
 		map[string]any{"val2": "val2"}}
 	expectedSetValues := []state.SetValue{
-		{Name: "name-zipkin", Value: "val-zipkin"},
-		{Name: "name", Value: "val"}}
+		{Name: "name-zipkin", Value: new("val-zipkin")},
+		{Name: "name", Value: new("val")}}
 
 	app := appWithFs(&App{
 		OverrideHelmBinary:              DefaultHelmBinary,
