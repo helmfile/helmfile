@@ -771,6 +771,14 @@ func (st *HelmState) reformat(spec *ReleaseSpec) []string {
 			kubecontext = spec.KubeContext
 		}
 
+		// The overrides apply to every release, including the needed one.
+		if st.OverrideKubeContext != "" {
+			kubecontext = st.OverrideKubeContext
+		}
+		if st.OverrideNamespace != "" {
+			ns = st.OverrideNamespace
+		}
+
 		if spec.Desired() && !releaseInstalledInfo[fmt.Sprintf("%s/%s/%s", kubecontext, ns, name)] {
 			st.logger.Warnf("WARNING: %s", fmt.Sprintf("release %s needs %s, but %s is not installed due to installed: false. Either mark %s as installed or remove %s from %s's needs", spec.Name, name, name, name, name, spec.Name))
 		}
@@ -792,7 +800,10 @@ func (st *HelmState) reformat(spec *ReleaseSpec) []string {
 
 		componentsAfterOverride = append(componentsAfterOverride, name)
 
-		needs = append(needs, strings.Join(componentsAfterOverride, "/"))
+		// Different needs can become the same release ID once overridden.
+		if id := strings.Join(componentsAfterOverride, "/"); !slices.Contains(needs, id) {
+			needs = append(needs, id)
+		}
 	}
 	return needs
 }

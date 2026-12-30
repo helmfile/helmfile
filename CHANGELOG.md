@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- `needs` entries written with a namespace or a kube context now follow `--namespace`, `--kube-context` and the top-level `namespace` and `kubeContext`, like the releases themselves. Such a helmfile used to fail with `depend(s) on an undefined release` when one of them was set. A release that lists the same need twice no longer panics (#3016)
 - Whole numbers from `.hcl` values files now reach templates as integers, as those from YAML files do, instead of as floats: `1000000` was rendered as `1e+06` and `123456789012` as `1.23456789012e+11`. A template that compares such a value with a float literal, e.g. `eq .Values.x 3.0`, needs `3` now, and `printf "%.0f"` on it needs `%d`
 - helmfile no longer panics when the `.hcl` values files of an environment define no value, for example because the whole `values` block is commented out (#3008)
 - `helmfile deps` no longer skips local charts when `helmfile.d` holds several files. It looked for them in the working directory instead of the helmfile's directory, took them for remote charts and exited successfully without running `helm dependency update` (#3004)

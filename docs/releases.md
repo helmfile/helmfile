@@ -12,6 +12,7 @@ releases:
 ```
 
 Be aware that you have to specify the kubecontext and namespace name if you configured one for the release(s).
+Write them as configured on the needed release: `--kube-context`, `--namespace` and the top-level `kubeContext` and `namespace` override them in `needs` as well.
 
 All the releases listed under `needs` are installed before(or deleted after) the release itself.
 
