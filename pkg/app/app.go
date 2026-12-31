@@ -2250,7 +2250,17 @@ Do you really want to apply?
 	// Traverse DAG of all the releases so that we don't suffer from false-positive missing dependencies
 	st.Releases = selectedAndNeededReleases
 
+	cleanupUnchanged := func() {
+		for id := range releasesWithNoChange {
+			r := releasesWithNoChange[id]
+			if _, err := st.TriggerCleanupEvent(&r, "apply"); err != nil {
+				a.Logger.Warnf("warn: %v\n", err)
+			}
+		}
+	}
+
 	if len(releasesToUpdate) == 0 && len(releasesToDelete) == 0 {
+		cleanupUnchanged()
 		return true, false, nil
 	}
 	affectedReleases := state.AffectedReleases{}
@@ -2346,12 +2356,7 @@ Do you really want to apply?
 
 	affectedReleases.DisplayAffectedReleases(c.Logger(), !c.NoColor())
 
-	for id := range releasesWithNoChange {
-		r := releasesWithNoChange[id]
-		if _, err := st.TriggerCleanupEvent(&r, "apply"); err != nil {
-			a.Logger.Warnf("warn: %v\n", err)
-		}
-	}
+	cleanupUnchanged()
 	if releasesToDelete == nil && releasesToUpdate == nil {
 		return true, false, nil
 	}
