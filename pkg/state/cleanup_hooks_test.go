@@ -33,18 +33,16 @@ func TestCleanupHooksRunAfterDestroyTestAndStatus(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			core, logs := observer.New(zap.InfoLevel)
 			st := &HelmState{
-				ReleaseSetSpec: ReleaseSetSpec{
-					Env: environment.Environment{Name: "default"},
-					Releases: []ReleaseSpec{{
-						Name: "example",
-						Hooks: []event.Hook{{
-							Events:   []string{"cleanup"},
-							Command:  "echo",
-							Args:     []string{"{{ .HelmfileCommand }}"},
-							ShowLogs: true,
-						}},
+				Env: environment.Environment{Name: "default"},
+				Releases: []ReleaseSpec{{
+					Name: "example",
+					Hooks: []event.Hook{{
+						Events:   []string{"cleanup"},
+						Command:  "echo",
+						Args:     []string{"{{ .HelmfileCommand }}"},
+						ShowLogs: true,
 					}},
-				},
+				}},
 				logger:         zap.New(core).Sugar(),
 				fs:             filesystem.DefaultFileSystem(),
 				RenderedValues: map[string]any{},
