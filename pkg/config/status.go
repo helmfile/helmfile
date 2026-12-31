@@ -32,5 +32,5 @@ func (s *StatusImpl) IncludeTransitiveNeeds() bool {
 
 // Concurrency returns the concurrency
 func (s *StatusImpl) Concurrency() int {
-	return s.StatusOptions.Concurrency
+	return resolveConcurrency(s.StatusOptions.Concurrency)
 }

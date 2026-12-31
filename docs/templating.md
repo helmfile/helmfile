@@ -69,6 +69,7 @@ Helmfile uses some OS environment variables to override default behaviour:
 * `HELMFILE_USE_HELM_STATUS_TO_CHECK_RELEASE_EXISTENCE` - expecting non-empty value to use `helm status` to check release existence, instead of `helm list` which is the default behaviour
 * `HELMFILE_EXPERIMENTAL` - enable experimental features, expecting `true` lower case
 * `HELMFILE_ENVIRONMENT` - specify [Helmfile environment](environments.md), it has lower priority than CLI argument `--environment`
+* `HELMFILE_CONCURRENCY` - specify the maximum number of concurrent helm processes to run, expecting a positive integer (any other value is ignored). It has lower priority than CLI argument `--concurrency`, so `--concurrency 0` still means unlimited
 * `HELMFILE_KUBE_CONTEXT` - specify the kubectl context, it has lower priority than CLI argument `--kube-context`
 * `HELMFILE_NAMESPACE` - specify the namespace, it has lower priority than CLI argument `--namespace`
 * `HELMFILE_HELM_BINARY` - specify the path to the helm binary, it has lower priority than CLI argument `--helm-binary`

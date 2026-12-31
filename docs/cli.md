@@ -632,7 +632,7 @@ Global flags are listed in the help output at the top of this page. The sections
 | `--output-dir` | temp dir | Directory to store charts. If not set, a temporary directory is used and deleted when the command terminates |
 | `--output-dir-template` | (default template) | Go text template for generating the output directory. Available fields: `{{ .OutputDir }}`, `{{ .ChartName }}`, `{{ .Release.* }}`, `{{ .Environment.Name }}`, `{{ .Environment.KubeContext }}`, `{{ .Environment.Values.* }}` |
 | `--write-output` | false | Write a helmfile.yaml to stdout with chart references updated to point to the downloaded local chart paths. Requires `--output-dir` |
-| `--concurrency` | 0 | Maximum number of concurrent helm processes to run, 0 is unlimited |
+| `--concurrency` | 0 | Maximum number of concurrent helm processes to run, 0 is unlimited. Overrides the `HELMFILE_CONCURRENCY` environment variable when specified |
 
 This is useful for air-gapped environments: download charts with `--output-dir` and `--write-output`, then transfer the output directory and the generated helmfile.yaml to the air-gapped environment.
 
@@ -678,7 +678,7 @@ The CLI `--template-args` flag overrides `helmDefaults.templateArgs` on a per-in
 | `--deleteWait` | false | Set `helm uninstall --wait` for every release, overriding `helmDefaults.deleteWait` and `releases[].deleteWait` |
 | `--deleteTimeout` | 0 | Time in seconds to wait for `helm uninstall --wait`, overriding `helmDefaults.deleteTimeout` and `releases[].deleteTimeout`. 0 keeps the helmfile setting, or helm's default of 300 |
 | `--cascade` | background | Pass cascade to helm exec |
-| `--concurrency` | 0 | Maximum number of concurrent helm processes to run, 0 is unlimited |
+| `--concurrency` | 0 | Maximum number of concurrent helm processes to run, 0 is unlimited. Overrides the `HELMFILE_CONCURRENCY` environment variable when specified |
 
 #### list flags
 

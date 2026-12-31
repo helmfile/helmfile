@@ -87,7 +87,7 @@ func NewDiffImpl(g *GlobalImpl, t *DiffOptions) *DiffImpl {
 
 // Concurrency returns the concurrency
 func (t *DiffImpl) Concurrency() int {
-	return t.DiffOptions.Concurrency
+	return resolveConcurrency(t.DiffOptions.Concurrency)
 }
 
 // IncludeNeeds returns the include needs
