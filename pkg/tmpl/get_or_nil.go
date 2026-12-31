@@ -39,6 +39,12 @@ func get(path string, varArgs ...any) (any, error) {
 	var ok bool
 	switch typedObj := obj.(type) {
 	case *map[string]any:
+		if typedObj == nil {
+			if defSet {
+				return def, nil
+			}
+			return nil, &noValueError{fmt.Sprintf("no value exist for key \"%s\": the parent value is nil", keys[0])}
+		}
 		obj = *typedObj
 	}
 	switch typedObj := obj.(type) {
@@ -72,14 +78,26 @@ func get(path string, varArgs ...any) (any, error) {
 		}
 		return nil, &noValueError{fmt.Sprintf("no value exist for key \"%s\": the parent value is nil", keys[0])}
 	default:
+		// Template data is commonly a pointer to a struct (for example
+		// *EnvironmentTemplateData), and a struct field on the path may be
+		// one too, so dereference pointers before looking for the field.
 		maybeStruct := reflect.ValueOf(typedObj)
+		for maybeStruct.Kind() == reflect.Pointer {
+			if maybeStruct.IsNil() {
+				if defSet {
+					return def, nil
+				}
+				return nil, &noValueError{fmt.Sprintf("no value exist for key \"%s\": the parent value is nil", keys[0])}
+			}
+			maybeStruct = maybeStruct.Elem()
+		}
 		if maybeStruct.Kind() != reflect.Struct {
 			return nil, &noValueError{fmt.Sprintf("unexpected type(%v) of value for key \"%s\": it must be either map[string]any or any struct", reflect.TypeOf(obj), keys[0])}
 		} else if maybeStruct.NumField() < 1 {
 			return nil, &noValueError{fmt.Sprintf("no accessible struct fields for key \"%s\"", keys[0])}
 		}
 		f := maybeStruct.FieldByName(keys[0])
-		if !f.IsValid() {
+		if !f.IsValid() || !f.CanInterface() {
 			if defSet {
 				return def, nil
 			}
