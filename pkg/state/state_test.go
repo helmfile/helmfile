@@ -7005,6 +7005,7 @@ func TestGetOCIChartPath(t *testing.T) {
 	tests := []struct {
 		name              string
 		tempDir           string
+		repositories      []RepositorySpec
 		release           *ReleaseSpec
 		chartName         string
 		chartVersion      string
@@ -7050,11 +7051,52 @@ func TestGetOCIChartPath(t *testing.T) {
 			expectedPath: "charts/karpenter/karpenter/0.37.0",
 			expectedErr:  false,
 		},
+		{
+			name:    "OCI chart of a configured repository",
+			tempDir: "charts",
+			repositories: []RepositorySpec{
+				{Name: "karpenter", URL: "public.ecr.aws:443/karpenter", OCI: true},
+			},
+			release: &ReleaseSpec{
+				Name:    "karpenter",
+				Chart:   "karpenter/karpenter",
+				Version: "0.37.0",
+			},
+			chartName:    "karpenter",
+			chartVersion: "0.37.0",
+			expectedPath: "charts/oci__public_ecr_aws_443/karpenter/karpenter/0.37.0",
+		},
+		{
+			name:    "OCI chart with full URL",
+			tempDir: "charts",
+			release: &ReleaseSpec{
+				Name:    "karpenter",
+				Chart:   "oci://public.ecr.aws:443/karpenter/karpenter",
+				Version: "0.37.0",
+			},
+			chartName:    "karpenter",
+			chartVersion: "0.37.0",
+			expectedPath: "charts/oci__public_ecr_aws_443/karpenter/karpenter/0.37.0",
+		},
+		{
+			name:    "OCI chart pinned to a digest",
+			tempDir: "charts",
+			release: &ReleaseSpec{
+				Name:    "karpenter",
+				Chart:   "karpenter/karpenter",
+				Version: "0.37.0@sha256:abc",
+			},
+			chartName:    "karpenter",
+			chartVersion: "0.37.0",
+			expectedPath: "charts/karpenter/karpenter/0.37.0@sha256_abc",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st := &HelmState{}
+			st := &HelmState{
+				Repositories: tt.repositories,
+			}
 			path, err := st.getOCIChartPath(tt.tempDir, tt.release, tt.chartName, tt.chartVersion, tt.outputDirTemplate)
 
 			if tt.expectedErr {
