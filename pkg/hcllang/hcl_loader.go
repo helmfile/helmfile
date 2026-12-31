@@ -1,10 +1,12 @@
 package hcllang
 
 import (
+	"bytes"
 	nativejson "encoding/json"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"dario.cat/mergo"
@@ -521,14 +523,47 @@ func (hl *HCLLoader) convertToGo(src map[string]cty.Value) (map[string]any, erro
 	}
 
 	var jsonunm map[string]any
-	err = nativejson.Unmarshal(b, &jsonunm)
+	decoder := nativejson.NewDecoder(bytes.NewReader(b))
+	// Without this, every number would become a float64
+	decoder.UseNumber()
+	err = decoder.Decode(&jsonunm)
 	if err != nil {
 		return nil, fmt.Errorf("could not unmarshall json : %s", err.Error())
 	}
 
 	if result, ok := jsonunm["value"].(map[string]any); ok {
+		if _, err := convertNumbers(result); err != nil {
+			return nil, fmt.Errorf("could not convert number : %w", err)
+		}
 		return result, nil
 	} else {
 		return nil, fmt.Errorf("could extract a map object from json \"value\" key")
 	}
+}
+
+// convertNumbers replaces each json.Number in v, including those nested in maps and lists,
+// with an int if it is a whole number that fits into one, and with a float64 otherwise.
+// Maps and lists are changed in place.
+func convertNumbers(v any) (any, error) {
+	var err error
+	switch v := v.(type) {
+	case nativejson.Number:
+		if i, err := strconv.Atoi(v.String()); err == nil {
+			return i, nil
+		}
+		return v.Float64()
+	case map[string]any:
+		for k := range v {
+			if v[k], err = convertNumbers(v[k]); err != nil {
+				return nil, err
+			}
+		}
+	case []any:
+		for i := range v {
+			if v[i], err = convertNumbers(v[i]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return v, nil
 }

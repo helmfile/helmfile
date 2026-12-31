@@ -152,10 +152,10 @@ func TestHCL_resultValidate(t *testing.T) {
 	}
 
 	expected := map[string]any{
-		"val1": float64(1),
+		"val1": 1,
 		"val2": "LOCAL",
 		"val3": "local1",
-		"val4": float64(-1),
+		"val4": -1,
 	}
 
 	if diff := cmp.Diff(expected, actual); diff != "" {
@@ -356,7 +356,7 @@ func TestHCL_ValuesOverride(t *testing.T) {
 		t.Fatalf("Expected config to be a map, got %T", actual["config"])
 	}
 
-	if config["replicas"] != float64(3) {
+	if config["replicas"] != 3 {
 		t.Errorf("Expected replicas=3 (overridden), got %v", config["replicas"])
 	}
 
@@ -419,7 +419,7 @@ func TestHCL_ValuesOverride(t *testing.T) {
 	if number_value[1] != "val2" {
 		t.Errorf("Expected number_value[1]='val2' (overridden), got %v", number_value[1])
 	}
-	if mixed_types["bool_value"] != float64(1) {
+	if mixed_types["bool_value"] != 1 {
 		t.Errorf("Expected bool_value=1 (overridden), got %v", mixed_types["bool_value"])
 	}
 	if mixed_types["list_value"] != "item1" {
@@ -562,6 +562,36 @@ func TestHCL_CIDRFunctions(t *testing.T) {
 		"netmask":  "255.255.0.0",
 		"subnet":   "10.2.0.0/16",
 		"subnets":  []any{"10.0.0.0/12", "10.16.0.0/12"},
+	}
+
+	if diff := cmp.Diff(expected, actual); diff != "" {
+		t.Error(diff)
+	}
+}
+
+// TestHCL_Numbers tests that whole numbers stay integers, as in YAML values files
+func TestHCL_Numbers(t *testing.T) {
+	l := newHCLLoader()
+	l.AddFile("testdata/numbers.hcl")
+
+	actual, err := l.HCLRender()
+	if err != nil {
+		t.Fatalf("Render error: %s", err.Error())
+	}
+
+	expected := map[string]any{
+		"small":    3,
+		"negative": -1,
+		"million":  1000000,
+		"account":  123456789012,
+		"big":      9007199254740993, // 2^53 + 1, not representable as float64
+		"too_big":  float64(1e20),    // does not fit into an int
+		"fraction": 1.5,
+		"list":     []any{1000000, 0.25},
+		"map": map[string]any{
+			"port":   8080,
+			"nested": []any{map[string]any{"id": 123456789012}},
+		},
 	}
 
 	if diff := cmp.Diff(expected, actual); diff != "" {
