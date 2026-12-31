@@ -574,3 +574,24 @@ func TestEnvValsLoad_HCLWithoutValues(t *testing.T) {
 		t.Error(diff)
 	}
 }
+
+// An unquoted date must reach templates and charts as written, not as
+// "2024-01-15 00:00:00 +0000 UTC" or "2024-01-15T00:00:00Z".
+func TestEnvValsLoad_UnquotedDate(t *testing.T) {
+	l := newLoader()
+
+	actual, err := l.LoadEnvironmentValues(nil, []any{"testdata/values.dates.yaml"}, nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expected := map[string]any{
+		"image": map[string]any{
+			"tag": "2024-01-15",
+		},
+	}
+
+	if diff := cmp.Diff(expected, actual); diff != "" {
+		t.Error(diff)
+	}
+}
