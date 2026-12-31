@@ -17,12 +17,12 @@ func TestStateMissingFileHandlerAppliesToSecrets(t *testing.T) {
 	warn := "Warn"
 	release := ReleaseSpec{Name: "example", Values: []any{"values.yaml"}, Secrets: []any{"secrets.yaml"}}
 	st := &HelmState{
-		ReleaseSetSpec: ReleaseSetSpec{MissingFileHandler: &warn},
-		basePath:       t.TempDir(),
-		logger:         logger,
-		fs:             filesystem.DefaultFileSystem(),
-		valsRuntime:    valsRuntime,
-		RenderedValues: map[string]any{},
+		MissingFileHandler: &warn,
+		basePath:           t.TempDir(),
+		logger:             logger,
+		fs:                 filesystem.DefaultFileSystem(),
+		valsRuntime:        valsRuntime,
+		RenderedValues:     map[string]any{},
 	}
 
 	files, err := st.generateValuesFiles(&exectest.Helm{}, &release, 0, false)
