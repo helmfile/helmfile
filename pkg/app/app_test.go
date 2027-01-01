@@ -2340,6 +2340,11 @@ releases:
 		{stateExternal, `{{ if (keys .Values | has "bar") }}{{ if (keys .Values.bar | has "baz") }}{{ .Values.bar.baz }}{{ end }}{{ end }}`, `BAZ`},
 		// See https://github.com/roboll/helmfile/issues/643
 		{stateExternal, `{{ range $service := .Values.services }}{{ $service.name }}{{ if hasKey $service "something" }}{{ $service.something }}{{ end }}{{ end }}`, `xyfalse`},
+		// The template root is a *state.EnvironmentTemplateData, so get and getOrNil must
+		// dereference pointer structs on the path. See https://github.com/helmfile/helmfile/pull/3023
+		{stateInline, `{{ getOrNil "Environment.Name" . }}`, `default`},
+		{stateInline, `{{ get "Environment.Name" "fallback" . }}`, `default`},
+		{stateInline, `{{ get "Environment.nope" "fallback" . }}`, `fallback`},
 	}
 	for i := range testcases {
 		tc := testcases[i]

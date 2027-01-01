@@ -200,3 +200,35 @@ func TestGetWithDefaultThroughNilValue(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, v)
 }
+
+func TestGetPointerStruct(t *testing.T) {
+	type Inner struct{ Bar string }
+	type Outer struct {
+		Inner  *Inner
+		hidden string
+	}
+	obj := &Outer{Inner: &Inner{Bar: "bar"}, hidden: "secret"}
+
+	v, err := get("Inner.Bar", obj)
+	require.NoError(t, err)
+	require.Equal(t, "bar", v)
+
+	v, err = get("Inner.Bar", "default", &Outer{})
+	require.NoError(t, err)
+	require.Equal(t, "default", v)
+
+	v, err = getOrNil("Inner.Bar", (*Outer)(nil))
+	require.NoError(t, err)
+	require.Nil(t, v)
+
+	_, err = get("hidden", obj)
+	require.Error(t, err)
+
+	v, err = get("hidden", "default", obj)
+	require.NoError(t, err)
+	require.Equal(t, "default", v)
+
+	v, err = getOrNil("foo", (*map[string]any)(nil))
+	require.NoError(t, err)
+	require.Nil(t, v)
+}
