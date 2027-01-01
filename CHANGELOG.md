@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- `.Environment.KubeContext` in the templated values files of an environment (`environments.<name>.values`) and of the top-level `values` now renders the `kubeContext` set on that environment, as it already did in release values files. It used to be empty or, in a multi-document helmfile, the one of an earlier document (#1213)
 - Whole numbers from `.hcl` values files now reach templates as integers, as those from YAML files do, instead of as floats: `1000000` was rendered as `1e+06` and `123456789012` as `1.23456789012e+11`. A template that compares such a value with a float literal, e.g. `eq .Values.x 3.0`, needs `3` now, and `printf "%.0f"` on it needs `%d`
 - helmfile no longer panics when the `.hcl` values files of an environment define no value, for example because the whole `values` block is commented out (#3008)
 - `helmfile deps` no longer skips local charts when `helmfile.d` holds several files. It looked for them in the working directory instead of the helmfile's directory, took them for remote charts and exited successfully without running `helm dependency update` (#3004)

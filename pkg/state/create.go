@@ -172,6 +172,17 @@ func (c *StateCreator) applyDefaultsAndOverrides(state *HelmState) {
 func (c *StateCreator) LoadEnvValues(target *HelmState, env string, failOnMissingEnv bool, ctxEnv, overrode *environment.Environment) (*HelmState, error) {
 	state := *target
 
+	// ctxEnv is what the values files are rendered with. It comes from the previous layer,
+	// so it lacks the kubeContext that this layer sets on the environment.
+	if kubeContext := state.Environments[env].KubeContext; kubeContext != "" {
+		newCtxEnv := environment.New(env)
+		if ctxEnv != nil {
+			*newCtxEnv = *ctxEnv
+		}
+		newCtxEnv.KubeContext = kubeContext
+		ctxEnv = newCtxEnv
+	}
+
 	e, err := c.loadEnvValues(&state, env, failOnMissingEnv, ctxEnv, overrode)
 	if err != nil {
 		return nil, &StateLoadError{fmt.Sprintf("failed to read %s", state.FilePath), err}
