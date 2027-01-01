@@ -35,3 +35,29 @@ func TestStateMissingFileHandlerAppliesToSecrets(t *testing.T) {
 		assert.Empty(t, got, tpe)
 	}
 }
+
+// TestStateReleaseMissingFileHandlerOverridesHelmfileForSecrets verifies that a release's own
+// missingFileHandler still wins over the helmfile's for secrets files, in both code paths:
+// `missingFileHandler: Error` on a release keeps a missing secrets file an error under a
+// helmfile with `missingFileHandler: Warn`, which is the migration for setups that relied on it.
+func TestStateReleaseMissingFileHandlerOverridesHelmfileForSecrets(t *testing.T) {
+	warn, errHandler := "Warn", "Error"
+	release := ReleaseSpec{Name: "example", MissingFileHandler: &errHandler, Secrets: []any{"secrets.yaml"}}
+	st := &HelmState{
+		MissingFileHandler: &warn,
+		basePath:           t.TempDir(),
+		logger:             logger,
+		fs:                 filesystem.DefaultFileSystem(),
+		valsRuntime:        valsRuntime,
+		RenderedValues:     map[string]any{},
+	}
+	const wantErr = `secrets file matching "secrets.yaml" does not exist`
+
+	files, err := st.generateSecretValuesFiles(&exectest.Helm{}, &release, 0)
+	require.ErrorContains(t, err, wantErr)
+	assert.Empty(t, files)
+
+	got, err := st.LoadYAMLForEmbedding(&release, release.Secrets, release.MissingFileHandler, "secrets", "")
+	require.ErrorContains(t, err, wantErr)
+	assert.Empty(t, got)
+}
