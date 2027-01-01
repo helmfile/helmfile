@@ -15,7 +15,8 @@ import (
 )
 
 // TestCleanupHooksRunAfterDestroyTestAndStatus verifies that the commands which run the
-// prepare hooks of a release run its cleanup hooks too.
+// prepare hooks of a release run its cleanup hooks too, also when the helm command
+// failed for the release.
 func TestCleanupHooksRunAfterDestroyTestAndStatus(t *testing.T) {
 	commands := map[string]func(*HelmState) []error{
 		"delete": func(st *HelmState) []error {
@@ -29,29 +30,47 @@ func TestCleanupHooksRunAfterDestroyTestAndStatus(t *testing.T) {
 		},
 	}
 
+	// A release name containing "error" makes the exectest helm fail the command.
+	releases := []struct {
+		name    string
+		wantErr bool
+	}{
+		{name: "example"},
+		{name: "error", wantErr: true},
+	}
+
 	for name, run := range commands {
 		t.Run(name, func(t *testing.T) {
-			core, logs := observer.New(zap.InfoLevel)
-			st := &HelmState{
-				Env: environment.Environment{Name: "default"},
-				Releases: []ReleaseSpec{{
-					Name: "example",
-					Hooks: []event.Hook{{
-						Events:   []string{"cleanup"},
-						Command:  "echo",
-						Args:     []string{"{{ .HelmfileCommand }}"},
-						ShowLogs: true,
-					}},
-				}},
-				logger:         zap.New(core).Sugar(),
-				fs:             filesystem.DefaultFileSystem(),
-				RenderedValues: map[string]any{},
+			for _, rel := range releases {
+				t.Run(rel.name, func(t *testing.T) {
+					core, logs := observer.New(zap.InfoLevel)
+					st := &HelmState{
+						Env: environment.Environment{Name: "default"},
+						Releases: []ReleaseSpec{{
+							Name: rel.name,
+							Hooks: []event.Hook{{
+								Events:   []string{"cleanup"},
+								Command:  "echo",
+								Args:     []string{"{{ .HelmfileCommand }}"},
+								ShowLogs: true,
+							}},
+						}},
+						logger:         zap.New(core).Sugar(),
+						fs:             filesystem.DefaultFileSystem(),
+						RenderedValues: map[string]any{},
+					}
+
+					errs := run(st)
+					if rel.wantErr {
+						require.NotEmpty(t, errs)
+					} else {
+						require.Empty(t, errs)
+					}
+
+					hookLogs := logs.FilterMessageSnippet("hook[cleanup] logs | " + name)
+					assert.Equal(t, 1, hookLogs.Len())
+				})
 			}
-
-			require.Empty(t, run(st))
-
-			hookLogs := logs.FilterMessageSnippet("hook[cleanup] logs | " + name)
-			assert.Equal(t, 1, hookLogs.Len())
 		})
 	}
 }
