@@ -173,6 +173,11 @@ func TestHelmState_ApplyOverrides_Needs(t *testing.T) {
 			want:  []string{"ctx0/apps/db", "ctx0/data/db", "ctx1/data/db", "ctx1//db"},
 		},
 		{
+			name:  "the same need listed twice",
+			needs: []string{"db", "db", "data/db", "data/db"},
+			want:  []string{"ctx0/apps/db", "ctx0/data/db"},
+		},
+		{
 			name:      "namespace override",
 			namespace: "over",
 			needs:     []string{"data/db", "ctx1/data/cache", "ctx1//queue"},
