@@ -8299,6 +8299,24 @@ func TestChartCacheKey(t *testing.T) {
 	if key2 != expected2 {
 		t.Errorf("Expected %+v, got %+v", expected2, key2)
 	}
+
+	// Test case 3: a chart that refers to a configured repository also carries the
+	// repository URL, so that the same repository name pointing to another registry
+	// (e.g. in another sub-helmfile) does not share the cache entry.
+	st3 := &HelmState{
+		Repositories: []RepositorySpec{{Name: "stable", URL: "https://charts.example.com", OCI: true}},
+	}
+	release3 := &ReleaseSpec{
+		Chart:   "stable/nginx",
+		Version: "1.2.3",
+	}
+
+	key3 := st3.getChartCacheKey(release3)
+	expected3 := ChartCacheKey{Chart: "stable/nginx", Version: "1.2.3", RepoURL: "https://charts.example.com"}
+
+	if key3 != expected3 {
+		t.Errorf("Expected %+v, got %+v", expected3, key3)
+	}
 }
 
 func TestChartCache(t *testing.T) {

@@ -2470,7 +2470,7 @@ func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurre
 		}
 		for key, s := range stats {
 			// The download cache (checkChartCache/addToChartCache) is keyed by
-			// chart+version alone, not by acquisition flags. If releases sharing a
+			// chart+version+repository URL alone, not by acquisition flags. If releases sharing a
 			// chart+version disagree on --verify/--keyring/--plain-http/
 			// --insecure-skip-tls-verify/--devel, whichever release's worker wins the
 			// download race would silently decide those settings for the others. Only
