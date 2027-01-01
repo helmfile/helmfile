@@ -2359,7 +2359,7 @@ Do you really want to apply?
 	return true, true, errs
 }
 
-// withoutOtherDefinitions returns the selected releases, then the releases that have another ID.
+// withoutOtherDefinitions returns the selected releases, then the releases whose ID is none of the selected ones.
 func withoutOtherDefinitions(releases, selected []state.ReleaseSpec) []state.ReleaseSpec {
 	ids := map[string]bool{}
 	for _, r := range selected {

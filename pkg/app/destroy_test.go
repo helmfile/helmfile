@@ -12,6 +12,7 @@ import (
 	"github.com/helmfile/helmfile/pkg/exectest"
 	ffs "github.com/helmfile/helmfile/pkg/filesystem"
 	"github.com/helmfile/helmfile/pkg/helmexec"
+	"github.com/helmfile/helmfile/pkg/state"
 )
 
 const (
@@ -423,4 +424,43 @@ releases:
 			},
 		})
 	})
+}
+
+func TestWithoutOtherDefinitions(t *testing.T) {
+	apiV1 := state.ReleaseSpec{Name: "api", Chart: "v1"}
+	apiV2 := state.ReleaseSpec{Name: "api", Chart: "v2"}
+	apiElsewhere := state.ReleaseSpec{Name: "api", Chart: "v1", Namespace: "other"}
+	dbV1 := state.ReleaseSpec{Name: "db", Chart: "v1"}
+	dbV2 := state.ReleaseSpec{Name: "db", Chart: "v2"}
+
+	tests := []struct {
+		name     string
+		releases []state.ReleaseSpec
+		selected []state.ReleaseSpec
+		want     []state.ReleaseSpec
+	}{
+		{
+			name:     "other definitions of a selected release",
+			releases: []state.ReleaseSpec{apiV1, apiV2, apiV1},
+			selected: []state.ReleaseSpec{apiV2},
+			want:     []state.ReleaseSpec{apiV2},
+		},
+		{
+			name:     "same name in another namespace",
+			releases: []state.ReleaseSpec{apiElsewhere, apiV1},
+			selected: []state.ReleaseSpec{apiV1},
+			want:     []state.ReleaseSpec{apiV1, apiElsewhere},
+		},
+		{
+			name:     "duplicates that are not selected",
+			releases: []state.ReleaseSpec{dbV1, apiV1, dbV2},
+			selected: []state.ReleaseSpec{apiV1},
+			want:     []state.ReleaseSpec{apiV1, dbV1, dbV2},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, withoutOtherDefinitions(tt.releases, tt.selected))
+		})
+	}
 }
