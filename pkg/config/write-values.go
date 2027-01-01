@@ -33,7 +33,7 @@ func NewWriteValuesImpl(g *GlobalImpl, b *WriteValuesOptions) *WriteValuesImpl {
 
 // Concurrency returns the concurrency
 func (c *WriteValuesImpl) Concurrency() int {
-	return c.WriteValuesOptions.Concurrency
+	return resolveConcurrency(c.WriteValuesOptions.Concurrency)
 }
 
 // Set returns the Set
