@@ -125,7 +125,7 @@ func NewSyncImpl(g *GlobalImpl, t *SyncOptions) *SyncImpl {
 
 // Concurrency returns the concurrency
 func (t *SyncImpl) Concurrency() int {
-	return t.SyncOptions.Concurrency
+	return resolveConcurrency(t.SyncOptions.Concurrency)
 }
 
 // IncludeNeeds returns the include needs

@@ -43,7 +43,7 @@ func NewUnittestImpl(g *GlobalImpl, u *UnittestOptions) *UnittestImpl {
 
 // Concurrency returns the concurrency
 func (u *UnittestImpl) Concurrency() int {
-	return u.UnittestOptions.Concurrency
+	return resolveConcurrency(u.UnittestOptions.Concurrency)
 }
 
 // Set returns the Set

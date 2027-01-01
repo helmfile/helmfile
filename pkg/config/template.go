@@ -71,7 +71,7 @@ func NewTemplateImpl(g *GlobalImpl, t *TemplateOptions) *TemplateImpl {
 
 // Concurrency returns the concurrency
 func (t *TemplateImpl) Concurrency() int {
-	return t.TemplateOptions.Concurrency
+	return resolveConcurrency(t.TemplateOptions.Concurrency)
 }
 
 // IncludeCRDs returns the include crds

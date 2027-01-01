@@ -535,6 +535,75 @@ releaseContext:
 	}
 }
 
+// The values files loaded with an environment can read the kubeContext of that environment.
+func TestReadFromYaml_EnvironmentKubeContextInValuesFiles(t *testing.T) {
+	const valuesFile = "/example/path/to/values.yaml.gotmpl"
+
+	tests := []struct {
+		name    string
+		content string
+		ctxEnv  *environment.Environment
+		want    string
+	}{
+		{
+			name: "environment values",
+			content: `environments:
+  production:
+    kubeContext: prod-cluster
+    values:
+    - values.yaml.gotmpl
+`,
+			want: "production@prod-cluster",
+		},
+		{
+			name: "top-level values",
+			content: `environments:
+  production:
+    kubeContext: prod-cluster
+values:
+- values.yaml.gotmpl
+`,
+			want: "production@prod-cluster",
+		},
+		{
+			name: "own kubeContext wins over the inherited one",
+			content: `environments:
+  production:
+    kubeContext: prod-cluster
+    values:
+    - values.yaml.gotmpl
+`,
+			ctxEnv: &environment.Environment{Name: "production", KubeContext: "inherited-cluster"},
+			want:   "production@prod-cluster",
+		},
+		{
+			name: "inherited kubeContext is kept when the environment sets none",
+			content: `environments:
+  production:
+    values:
+    - values.yaml.gotmpl
+`,
+			ctxEnv: &environment.Environment{Name: "production", KubeContext: "inherited-cluster"},
+			want:   "production@inherited-cluster",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testFs := testhelper.NewTestFs(map[string]string{
+				valuesFile: `target: "{{ .Environment.Name }}@{{ .Environment.KubeContext }}"`,
+			})
+			testFs.Cwd = "/example/path/to"
+
+			r := remote.NewRemote(logger, testFs.Cwd, testFs.ToFileSystem())
+			state, err := NewCreator(logger, testFs.ToFileSystem(), nil, nil, "", "", r, false, "").
+				ParseAndLoad([]byte(tt.content), testFs.Cwd, "/example/path/to/helmfile.yaml", "production", true, true, true, tt.ctxEnv, nil)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, state.RenderedValues["target"])
+		})
+	}
+}
+
 // newGitRepoWithValuesFile creates a git repository with a committed values.yaml
 // on the main branch, and returns its path.
 func newGitRepoWithValuesFile(t *testing.T) string {
