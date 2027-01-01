@@ -1843,6 +1843,8 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 	}
 
 	modified := false
+	// rewrittenRepos maps each relative file:// repository to its absolute form.
+	rewrittenRepos := map[string]string{}
 	for i := range chartMeta.Dependencies {
 		dep := &chartMeta.Dependencies[i]
 		if after, ok := strings.CutPrefix(dep.Repository, "file://"); ok {
@@ -1856,6 +1858,7 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 				}
 
 				st.logger.Debugf("Rewriting Chart dependency %s from %s to file://%s", dep.Name, dep.Repository, absPath)
+				rewrittenRepos[dep.Repository] = "file://" + absPath
 				dep.Repository = "file://" + absPath
 				modified = true
 			}
@@ -1957,7 +1960,7 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 				req = append(req, dep)
 			}
 
-			rewriteLockedDependencyRepositories(lock.Dependencies, req)
+			rewriteLockedDependencyRepositories(lock.Dependencies, req, rewrittenRepos)
 
 			// Normalize lock.Dependencies ImportValues to avoid json.Marshal failures
 			// when go-yaml v2 decodes nested maps as map[interface{}]interface{}.
@@ -2004,10 +2007,16 @@ func (st *HelmState) rewriteChartDependencies(chartPath string) (string, func(),
 // rewriteLockedDependencyRepositories mirrors rewritten file:// repository URLs
 // onto matching lock entries. Without this, helm dependency build would resolve
 // relative paths against the moved chart directory and fail. Versions in the lock
-// are left untouched. Match on Name + Alias to distinguish dependencies with the
-// same name.
-func rewriteLockedDependencyRepositories(locked, requested []*helmchart.Dependency) {
+// are left untouched. Helm copies the repository of Chart.yaml into the lock as is
+// but leaves out the alias, so the original repository identifies the entry, even
+// when several dependencies have the same name. A lock that is older than Chart.yaml
+// can have another repository; such an entry is matched on Name + Alias.
+func rewriteLockedDependencyRepositories(locked, requested []*helmchart.Dependency, rewrittenRepos map[string]string) {
 	for _, ld := range locked {
+		if repo, ok := rewrittenRepos[ld.Repository]; ok {
+			ld.Repository = repo
+			continue
+		}
 		if !strings.HasPrefix(ld.Repository, "file://") {
 			continue
 		}
