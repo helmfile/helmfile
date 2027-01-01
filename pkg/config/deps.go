@@ -44,5 +44,5 @@ func (d *DepsImpl) IncludeTransitiveNeeds() bool {
 
 // Concurrency returns the concurrency
 func (c *DepsImpl) Concurrency() int {
-	return c.DepsOptions.Concurrency
+	return resolveConcurrency(c.DepsOptions.Concurrency)
 }

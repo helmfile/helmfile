@@ -24,7 +24,7 @@ func bindCommonDiffFlags(f *pflag.FlagSet, opts *config.DiffOptions, globalArgs 
 	f.StringVar(globalArgs, "args", "", "pass args to helm diff")
 	f.StringArrayVar(&opts.Set, "set", nil, "additional values to be merged into the helm command --set flag")
 	f.StringArrayVar(&opts.Values, "values", nil, "additional value files to be merged into the helm command --values flag")
-	f.IntVar(&opts.Concurrency, "concurrency", 0, "maximum number of concurrent helm processes to run, 0 is unlimited")
+	bindConcurrencyFlag(f, &opts.Concurrency)
 	f.BoolVar(&opts.Validate, "validate", false, "validate your manifests against the Kubernetes cluster you are currently pointing at. Note that this requires access to a Kubernetes cluster to obtain information necessary for validating, like the diff of available API versions")
 	f.BoolVar(&opts.SkipNeeds, "skip-needs", true, `do not automatically include releases from the target release's "needs" when --selector/-l flag is provided. Does nothing when --selector/-l flag is not provided. Defaults to true when --include-needs or --include-transitive-needs is not provided`)
 	f.BoolVar(&opts.IncludeTests, "include-tests", false, "enable the diffing of the helm test hooks")

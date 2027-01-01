@@ -2359,6 +2359,21 @@ Do you really want to apply?
 	return true, true, errs
 }
 
+// withoutOtherDefinitions returns the selected releases, then the releases whose ID is none of the selected ones.
+func withoutOtherDefinitions(releases, selected []state.ReleaseSpec) []state.ReleaseSpec {
+	ids := map[string]bool{}
+	for _, r := range selected {
+		ids[state.ReleaseToID(&r)] = true
+	}
+	kept := slices.Clone(selected)
+	for _, r := range releases {
+		if !ids[state.ReleaseToID(&r)] {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
 func (a *App) delete(r *Run, purge bool, c DestroyConfigProvider) (bool, []error) {
 	st := r.state
 	helm := r.helm
@@ -2421,6 +2436,8 @@ Do you really want to delete?
 		r.helm.SetExtraArgs(GetArgs(c.Args(), r.state)...)
 
 		if len(releasesToDelete) > 0 {
+			// The DAG returns every definition of a release to delete, so keep only the selected one.
+			st.Releases = withoutOtherDefinitions(st.Releases, toSync)
 			_, deletionErrs := withDAG(st, helm, a.Logger, state.PlanOptions{SelectedReleases: toDelete, Reverse: true, SkipNeeds: true}, a.WrapWithoutSelector(func(subst *state.HelmState, helm helmexec.Interface) []error {
 				return subst.DeleteReleases(&affectedReleases, helm, c.Concurrency(), purge, c.Cascade(), c.DeleteWait(), c.DeleteTimeout())
 			}))

@@ -38,7 +38,7 @@ func NewDestroyImpl(g *GlobalImpl, b *DestroyOptions) *DestroyImpl {
 
 // Concurrency returns the concurrency
 func (c *DestroyImpl) Concurrency() int {
-	return c.DestroyOptions.Concurrency
+	return resolveConcurrency(c.DestroyOptions.Concurrency)
 }
 
 // SkipCharts returns skipCharts flag

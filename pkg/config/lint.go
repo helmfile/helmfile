@@ -40,7 +40,7 @@ func NewLintImpl(g *GlobalImpl, b *LintOptions) *LintImpl {
 
 // Concurrency returns the concurrency
 func (l *LintImpl) Concurrency() int {
-	return l.LintOptions.Concurrency
+	return resolveConcurrency(l.LintOptions.Concurrency)
 }
 
 // Set returns the Set

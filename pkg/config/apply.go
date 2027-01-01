@@ -141,7 +141,7 @@ func (a *ApplyImpl) Set() []string {
 
 // Concurrency returns the concurrency.
 func (a *ApplyImpl) Concurrency() int {
-	return a.ApplyOptions.Concurrency
+	return resolveConcurrency(a.ApplyOptions.Concurrency)
 }
 
 // Context returns the context.

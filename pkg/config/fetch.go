@@ -33,7 +33,7 @@ func NewFetchImpl(g *GlobalImpl, b *FetchOptions) *FetchImpl {
 
 // Concurrency returns the concurrency
 func (c *FetchImpl) Concurrency() int {
-	return c.FetchOptions.Concurrency
+	return resolveConcurrency(c.FetchOptions.Concurrency)
 }
 
 // OutputDir returns the args

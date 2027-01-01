@@ -40,7 +40,7 @@ func NewTestImpl(g *GlobalImpl, t *TestOptions) *TestImpl {
 
 // Concurrency returns the concurrency
 func (t *TestImpl) Concurrency() int {
-	return t.TestOptions.Concurrency
+	return resolveConcurrency(t.TestOptions.Concurrency)
 }
 
 // Cleanup returns the cleanup

@@ -15,6 +15,7 @@ const (
 	DisableRunnerUniqueID = "HELMFILE_DISABLE_RUNNER_UNIQUE_ID"
 	Experimental          = "HELMFILE_EXPERIMENTAL" // environment variable for experimental features, expecting "true" lower case
 	Environment           = "HELMFILE_ENVIRONMENT"
+	Concurrency           = "HELMFILE_CONCURRENCY"
 	KubeContext           = "HELMFILE_KUBE_CONTEXT"
 	Namespace             = "HELMFILE_NAMESPACE"
 	HelmBinary            = "HELMFILE_HELM_BINARY"

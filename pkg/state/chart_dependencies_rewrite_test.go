@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	helmchart "helm.sh/helm/v3/pkg/chart"
 
@@ -935,6 +937,103 @@ dependencies:
 	}
 	if !filepath.IsAbs(strings.TrimPrefix(dep2.Repository, "file://")) {
 		t.Errorf("expected second dep repository to be an absolute file:// path, got %q", dep2.Repository)
+	}
+}
+
+// TestRewriteChartDependencies_LockWithoutAlias uses a Chart.lock as helm writes
+// it: only name, repository and version, even for a dependency with an alias.
+func TestRewriteChartDependencies_LockWithoutAlias(t *testing.T) {
+	root := t.TempDir()
+	absRepo := func(name string) string { return "file://" + filepath.Join(root, name) }
+
+	tests := []struct {
+		name      string
+		chartDeps string
+		lockDeps  string
+		want      []string
+	}{
+		{
+			name: "aliased dependency",
+			chartDeps: `
+- name: lib
+  repository: file://../lib
+  version: 1.0.0
+  alias: cache
+`,
+			lockDeps: `
+- name: lib
+  repository: file://../lib
+  version: 1.0.0
+`,
+			want: []string{absRepo("lib")},
+		},
+		{
+			name: "same name with different paths",
+			chartDeps: `
+- name: lib
+  repository: file://../lib
+  version: 1.0.0
+- name: lib
+  repository: file://../lib-alt
+  version: 2.0.0
+  alias: alt
+`,
+			lockDeps: `
+- name: lib
+  repository: file://../lib
+  version: 1.0.0
+- name: lib
+  repository: file://../lib-alt
+  version: 2.0.0
+`,
+			want: []string{absRepo("lib"), absRepo("lib-alt")},
+		},
+		{
+			name: "path changed after the lock was written",
+			chartDeps: `
+- name: lib
+  repository: file://../moved/lib
+  version: 1.0.0
+`,
+			lockDeps: `
+- name: lib
+  repository: file://../lib
+  version: 1.0.0
+`,
+			want: []string{absRepo("moved/lib")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chartDir := filepath.Join(root, "app")
+			require.NoError(t, os.MkdirAll(chartDir, 0755))
+			chartYaml := "apiVersion: v2\nname: app\nversion: 0.1.0\ndependencies:" + tt.chartDeps
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte(chartYaml), 0644))
+			chartLock := "dependencies:" + tt.lockDeps + "digest: sha256:0\ngenerated: \"2024-01-01T00:00:00Z\"\n"
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.lock"), []byte(chartLock), 0644))
+
+			st := &HelmState{
+				basePath: chartDir,
+				fs:       filesystem.DefaultFileSystem(),
+				logger:   zap.NewNop().Sugar(),
+			}
+			rewrittenPath, cleanup, err := st.rewriteChartDependencies(chartDir)
+			require.NoError(t, err)
+			defer cleanup()
+
+			lockData, err := os.ReadFile(filepath.Join(rewrittenPath, "Chart.lock"))
+			require.NoError(t, err)
+			var lock struct {
+				Dependencies []*helmchart.Dependency `yaml:"dependencies"`
+			}
+			require.NoError(t, yaml.Unmarshal(lockData, &lock))
+
+			var got []string
+			for _, d := range lock.Dependencies {
+				got = append(got, d.Repository)
+			}
+			assert.Equal(t, tt.want, got)
+		})
 	}
 }
 
