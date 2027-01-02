@@ -3716,6 +3716,7 @@ func (st *HelmState) ReleaseStatuses(helm helmexec.Interface, workerLimit int) [
 
 		statusContext := st.createHelmContext(&release, workerIndex)
 		statusContext.Ctx = ctx
+		defer st.cleanupAfterRelease(ctx, &release, "status")
 		return helm.ReleaseStatus(statusContext, release.Name, flags...)
 	})
 }
@@ -3752,6 +3753,8 @@ func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm hel
 		context := st.createHelmContext(&release, workerIndex)
 		context.Ctx = ctx
 
+		defer st.cleanupAfterRelease(ctx, &release, "delete")
+
 		start := time.Now()
 		if _, err := st.triggerReleaseEvent("preuninstall", nil, &release, "delete", ctx); err != nil {
 			release.duration = time.Since(start)
@@ -3787,6 +3790,16 @@ func (st *HelmState) DeleteReleases(affectedReleases *AffectedReleases, helm hel
 		m.Unlock()
 		return nil
 	})
+}
+
+// cleanupAfterRelease runs the cleanup hooks of a release once the command is done with it.
+func (st *HelmState) cleanupAfterRelease(ctx gocontext.Context, release *ReleaseSpec, helmfileCommand string) {
+	if len(release.Hooks) == 0 {
+		return
+	}
+	if _, err := st.TriggerCleanupEvent(release, helmfileCommand, ctx); err != nil {
+		st.logger.Warnf("warn: %v\n", err)
+	}
 }
 
 type TestOpts struct {
@@ -3834,6 +3847,7 @@ func (st *HelmState) TestReleases(helm helmexec.Interface, cleanup bool, timeout
 
 		testContext := st.createHelmContext(&release, workerIndex)
 		testContext.Ctx = ctx
+		defer st.cleanupAfterRelease(ctx, &release, "test")
 		return helm.TestRelease(testContext, release.Name, flags...)
 	})
 }
