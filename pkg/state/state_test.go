@@ -7005,6 +7005,7 @@ func TestGetOCIChartPath(t *testing.T) {
 	tests := []struct {
 		name              string
 		tempDir           string
+		repositories      []RepositorySpec
 		release           *ReleaseSpec
 		chartName         string
 		chartVersion      string
@@ -7050,11 +7051,52 @@ func TestGetOCIChartPath(t *testing.T) {
 			expectedPath: "charts/karpenter/karpenter/0.37.0",
 			expectedErr:  false,
 		},
+		{
+			name:    "OCI chart of a configured repository",
+			tempDir: "charts",
+			repositories: []RepositorySpec{
+				{Name: "karpenter", URL: "public.ecr.aws:443/karpenter", OCI: true},
+			},
+			release: &ReleaseSpec{
+				Name:    "karpenter",
+				Chart:   "karpenter/karpenter",
+				Version: "0.37.0",
+			},
+			chartName:    "karpenter",
+			chartVersion: "0.37.0",
+			expectedPath: "charts/oci__public_ecr_aws_443/karpenter/karpenter/0.37.0",
+		},
+		{
+			name:    "OCI chart with full URL",
+			tempDir: "charts",
+			release: &ReleaseSpec{
+				Name:    "karpenter",
+				Chart:   "oci://public.ecr.aws:443/karpenter/karpenter",
+				Version: "0.37.0",
+			},
+			chartName:    "karpenter",
+			chartVersion: "0.37.0",
+			expectedPath: "charts/oci__public_ecr_aws_443/karpenter/karpenter/0.37.0",
+		},
+		{
+			name:    "OCI chart pinned to a digest",
+			tempDir: "charts",
+			release: &ReleaseSpec{
+				Name:    "karpenter",
+				Chart:   "karpenter/karpenter",
+				Version: "0.37.0@sha256:abc",
+			},
+			chartName:    "karpenter",
+			chartVersion: "0.37.0",
+			expectedPath: "charts/karpenter/karpenter/0.37.0@sha256_abc",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st := &HelmState{}
+			st := &HelmState{
+				Repositories: tt.repositories,
+			}
 			path, err := st.getOCIChartPath(tt.tempDir, tt.release, tt.chartName, tt.chartVersion, tt.outputDirTemplate)
 
 			if tt.expectedErr {
@@ -8256,6 +8298,24 @@ func TestChartCacheKey(t *testing.T) {
 
 	if key2 != expected2 {
 		t.Errorf("Expected %+v, got %+v", expected2, key2)
+	}
+
+	// Test case 3: a chart that refers to a configured repository also carries the
+	// repository URL, so that the same repository name pointing to another registry
+	// (e.g. in another sub-helmfile) does not share the cache entry.
+	st3 := &HelmState{
+		Repositories: []RepositorySpec{{Name: "stable", URL: "https://charts.example.com", OCI: true}},
+	}
+	release3 := &ReleaseSpec{
+		Chart:   "stable/nginx",
+		Version: "1.2.3",
+	}
+
+	key3 := st3.getChartCacheKey(release3)
+	expected3 := ChartCacheKey{Chart: "stable/nginx", Version: "1.2.3", RepoURL: "https://charts.example.com"}
+
+	if key3 != expected3 {
+		t.Errorf("Expected %+v, got %+v", expected3, key3)
 	}
 }
 

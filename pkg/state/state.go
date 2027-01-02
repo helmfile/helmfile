@@ -2479,7 +2479,7 @@ func (st *HelmState) PrepareCharts(helm helmexec.Interface, dir string, concurre
 		}
 		for key, s := range stats {
 			// The download cache (checkChartCache/addToChartCache) is keyed by
-			// chart+version alone, not by acquisition flags. If releases sharing a
+			// chart+version+repository URL alone, not by acquisition flags. If releases sharing a
 			// chart+version disagree on --verify/--keyring/--plain-http/
 			// --insecure-skip-tls-verify/--devel, whichever release's worker wins the
 			// download race would silently decide those settings for the others. Only
@@ -6366,6 +6366,9 @@ func (st *HelmState) Reverse() {
 type ChartCacheKey struct {
 	Chart   string
 	Version string
+	// RepoURL is the URL of the repository that Chart refers to by name, if any.
+	// Sub-helmfiles can use the same repository name for different repositories.
+	RepoURL string
 }
 
 var downloadedCharts = make(map[ChartCacheKey]string) // key -> chart path
@@ -6378,9 +6381,14 @@ func (st *HelmState) getChartCacheKey(release *ReleaseSpec) ChartCacheKey {
 		// Use empty string for latest version
 		version = ""
 	}
+	var repoURL string
+	if repo, _ := st.GetRepositoryAndNameFromChartName(release.Chart); repo != nil {
+		repoURL = repo.URL
+	}
 	return ChartCacheKey{
 		Chart:   release.Chart,
 		Version: version,
+		RepoURL: repoURL,
 	}
 }
 
@@ -6992,6 +7000,11 @@ func (st *HelmState) FullFilePath() (string, error) {
 	return filepath.Join(wd, st.basePath, st.FilePath), err
 }
 
+// getOCIChartPath returns the directory an OCI chart is downloaded to. Without an
+// outputDirTemplate it is below the cache directory that all helmfile runs share,
+// so the path has to identify the chart on its own: it holds the registry rather
+// than the repository name, which only has a meaning within one helmfile, and the
+// digest when the version is pinned to one.
 func (st *HelmState) getOCIChartPath(tempDir string, release *ReleaseSpec, chartName, chartVersion, outputDirTemplate string) (string, error) {
 	if outputDirTemplate != "" {
 		return st.generateChartPath(chartName, tempDir, release, outputDirTemplate)
@@ -7005,10 +7018,21 @@ func (st *HelmState) getOCIChartPath(tempDir string, release *ReleaseSpec, chart
 		".", "_",
 		"&", "_",
 	)
-	qName := strings.Split(replacer.Replace(release.Chart), "/")
+	chart := release.Chart
+	if repo, name := st.GetRepositoryAndNameFromChartName(chart); repo != nil {
+		// The same path as for a release that uses the full oci:// URL.
+		chart = fmt.Sprintf("oci://%s/%s", repo.URL, name)
+	}
+	qName := strings.Split(replacer.Replace(chart), "/")
+
+	versionElem := safeVersionPath(chartVersion)
+	// chartVersion comes without the digest.
+	if _, digest := parseVersionDigest(release.Version); digest != "" {
+		versionElem += "@" + strings.ReplaceAll(digest, ":", "_")
+	}
 
 	pathElems = append(pathElems, qName...)
-	pathElems = append(pathElems, safeVersionPath(chartVersion))
+	pathElems = append(pathElems, versionElem)
 	return filepath.Join(pathElems...), nil
 }
 

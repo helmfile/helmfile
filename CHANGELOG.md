@@ -35,6 +35,7 @@
 - A non-2xx response to the `GET` of an HTTP remote file (e.g. `429 Too Many Requests` after a successful `HEAD`) now fails the command instead of being cached and used as the file's content on this and later runs
 - The `missingFileHandler` set at the top of a helmfile now also applies to the `secrets` files of releases, and to their `values` and `secrets` in `helmfile build --embed-values`. With `missingFileHandler: Warn`, a missing values file was skipped but a missing secrets file failed the command (#3020)
 - Fix `--state-values-set` dropping values set by `--state-values-set-string` in the same list (#3012)
+- Fix the shared OCI chart cache serving the wrong chart. Two helmfiles or environments that use the same repository name for different registries, or a version pinned to a new digest, got the chart that was cached first. Charts cached under the old path are downloaded once more; `helmfile cache cleanup` removes them (#3019)
 - `helmfile sync` and `helmfile apply` now honor `--enforce-needs-are-installed`: they fail, before installing, upgrading or deleting any release of the file, when a selected release to install needs one marked `installed: false`. They used to accept the option and ignore it (#3006)
 - `helmfile destroy` now deletes a release only once when it is defined several times and a selector picks one of the definitions (#3014)
 - `helmfile destroy`, `test` and `status` now run the `cleanup` hooks of the releases they processed. `test` and `status` never ran them, and `destroy` only for releases that are not installed (#3022)
