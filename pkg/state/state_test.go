@@ -159,6 +159,71 @@ func TestHelmState_applyDefaultsTo(t *testing.T) {
 	}
 }
 
+func TestHelmState_ApplyOverrides_Needs(t *testing.T) {
+	tests := []struct {
+		name        string
+		kubeContext string
+		namespace   string
+		needs       []string
+		want        []string
+	}{
+		{
+			name:  "no override",
+			needs: []string{"db", "data/db", "ctx1/data/db", "ctx1//db"},
+			want:  []string{"ctx0/apps/db", "ctx0/data/db", "ctx1/data/db", "ctx1//db"},
+		},
+		{
+			name:  "the same need listed twice",
+			needs: []string{"db", "db", "data/db", "data/db"},
+			want:  []string{"ctx0/apps/db", "ctx0/data/db"},
+		},
+		{
+			name:      "namespace override",
+			namespace: "over",
+			needs:     []string{"data/db", "ctx1/data/cache", "ctx1//queue"},
+			want:      []string{"ctx0/over/db", "ctx1/over/cache", "ctx1/over/queue"},
+		},
+		{
+			name:        "kube context override",
+			kubeContext: "ctx2",
+			needs:       []string{"data/db", "ctx1/data/cache", "ctx1//queue", "arn:aws:eks:cluster/ctx1/data/search"},
+			want:        []string{"ctx2/data/db", "ctx2/data/cache", "ctx2//queue", "ctx2/data/search"},
+		},
+		{
+			name:        "namespace and kube context override",
+			kubeContext: "ctx2",
+			namespace:   "over",
+			needs:       []string{"db", "data/cache", "ctx1/data/queue"},
+			want:        []string{"ctx2/over/db", "ctx2/over/cache", "ctx2/over/queue"},
+		},
+		{
+			name:        "needs that become the same release are listed once",
+			kubeContext: "ctx2",
+			namespace:   "over",
+			needs:       []string{"data1/db", "data2/db", "ctx1/data1/db", "over/db"},
+			want:        []string{"ctx2/over/db"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &HelmState{
+				logger:              logger,
+				OverrideKubeContext: tt.kubeContext,
+				OverrideNamespace:   tt.namespace,
+			}
+			spec := ReleaseSpec{Name: "web", Namespace: "apps", KubeContext: "ctx0", Needs: tt.needs}
+
+			state.ApplyOverrides(&spec)
+			require.Equal(t, tt.want, spec.Needs)
+
+			// Several commands apply the overrides more than once.
+			state.ApplyOverrides(&spec)
+			require.Equal(t, tt.want, spec.Needs)
+		})
+	}
+}
+
 func TestHelmState_flagsForUpgrade(t *testing.T) {
 	enable := true
 	disable := false
