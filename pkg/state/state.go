@@ -5651,7 +5651,7 @@ func (st *HelmState) generateSecretValuesFiles(helm helmexec.Interface, release 
 
 		switch value := v.(type) {
 		case string:
-			paths, skip, err = st.storage().resolveFile(release.MissingFileHandler, "secrets", release.ValuesPathPrefix+value, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
+			paths, skip, err = st.storage().resolveFile(st.getReleaseMissingFileHandler(release), "secrets", release.ValuesPathPrefix+value, st.getReleaseMissingFileHandlerConfig(release).resolveFileOptions()...)
 			if err != nil {
 				return nil, err
 			}
@@ -6297,6 +6297,10 @@ func (st *HelmState) ToYaml() (string, error) {
 // can embed them into its output. tpe is "values" or "secrets" and is only used in error and log messages.
 func (st *HelmState) LoadYAMLForEmbedding(release *ReleaseSpec, entries []any, missingFileHandler *string, tpe, pathPrefix string) ([]any, error) {
 	var result []any
+
+	if missingFileHandler == nil {
+		missingFileHandler = st.getReleaseMissingFileHandler(release)
+	}
 
 	for _, v := range entries {
 		switch t := v.(type) {
